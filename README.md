@@ -134,6 +134,8 @@ person.**
   cache, so going back reloads the page (from the proxy cache).
 - **Service workers:** pages that keep their own copies with the Cache API
   are not affected, since that is not the HTTP cache.
+- **Site icons:** browsers keep site icons (favicons) in their own store,
+  outside the HTTP cache, whatever the headers say.
 - **Range requests:** these do not fill the cache. A media file is stored
   once something fetches it whole.
 - **Version pins:** durable-cache supports the pingora 0.9 line only.
@@ -143,9 +145,24 @@ person.**
 ## Development
 
 ```bash
-cargo test           # unit tests and end-to-end tests
+cargo test           # unit, end-to-end and headless-browser tests
 cargo clippy --all-targets
 ```
+
+The browser tests (`tests/browser.rs`) drive a headless Firefox over
+WebDriver BiDi, which Firefox serves itself, so no geckodriver is needed.
+They need Firefox and NSS's `certutil` (Debian: `firefox-esr`,
+`libnss3-tools`). Without them the tests print `skipped` and pass.
+`LOCAL_PROXY_FIREFOX` selects another Firefox binary. They check two things:
+
+- **Through the proxy:** a page with a stylesheet, a script and an image,
+  all `max-age=3600`, renders on both of two visits. Firefox fetches every
+  file from the network on each visit and never from its own cache; the
+  proxy answers the second visit from its cache; and the origin sees each
+  file once.
+- **Directly to the origin (the control):** the same Firefox does cache
+  those files, which shows the first test would notice if browser caching
+  happened.
 
 The end-to-end tests (`tests/e2e.rs`) start the real binary between a client
 and a local origin, over both HTTP and HTTPS. They check the following:

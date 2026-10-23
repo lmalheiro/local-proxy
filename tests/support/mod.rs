@@ -143,56 +143,82 @@ fn respond(req: Request<Bytes>, hits: &Mutex<HashMap<String, usize>>) -> Respons
 
     let mut resp = Response::builder();
     let mut etag = None;
-    let body = match path.as_str() {
+    let body: Bytes = match path.as_str() {
         "/max-age" => {
             resp = resp.header("cache-control", "max-age=60");
             etag = Some("\"v1\"");
-            "max-age".to_string()
+            "max-age".into()
         }
         "/no-store" => {
             resp = resp.header("cache-control", "no-store");
-            "no-store".to_string()
+            "no-store".into()
         }
         "/no-cache" => {
             resp = resp.header("cache-control", "no-cache");
             etag = Some("\"v1\"");
-            "no-cache".to_string()
+            "no-cache".into()
         }
         "/heuristic" => {
             let modified = SystemTime::now() - Duration::from_secs(10 * 24 * 3600);
             resp = resp.header("last-modified", httpdate::fmt_http_date(modified));
-            "heuristic".to_string()
+            "heuristic".into()
         }
         "/vary" => {
             resp = resp
                 .header("cache-control", "max-age=60")
                 .header("vary", "Accept-Language");
-            header("accept-language")
+            header("accept-language").into()
         }
         "/private" => {
             resp = resp.header("cache-control", "private, max-age=60");
-            header("cookie")
+            header("cookie").into()
         }
         "/cookie" => {
             resp = resp
                 .header("cache-control", "max-age=60")
                 .header("set-cookie", "session=abc; Path=/");
-            "cookie".to_string()
+            "cookie".into()
         }
         "/auth" => {
             resp = resp.header("cache-control", "max-age=60");
-            header("authorization")
+            header("authorization").into()
         }
         "/echo" => {
             let mut echo = format!("{} {} host={}", req.method(), req.uri(), header("host"));
             if !req.body().is_empty() {
                 echo += &format!(" body={}", String::from_utf8_lossy(req.body()));
             }
-            echo
+            echo.into()
         }
         "/big" => {
             resp = resp.header("cache-control", "max-age=60");
-            "x".repeat(64 * 1024)
+            "x".repeat(64 * 1024).into()
+        }
+        // A page with a stylesheet, a script and an image, all long-lived:
+        // what a browser would normally keep in its own cache.
+        "/page.html" => {
+            resp = resp
+                .header("content-type", "text/html; charset=utf-8")
+                .header("cache-control", LONG_LIVED);
+            Bytes::from_static(PAGE_HTML)
+        }
+        "/style.css" => {
+            resp = resp
+                .header("content-type", "text/css")
+                .header("cache-control", LONG_LIVED);
+            Bytes::from_static(b"body { background-color: rgb(1, 2, 3); }")
+        }
+        "/app.js" => {
+            resp = resp
+                .header("content-type", "text/javascript")
+                .header("cache-control", LONG_LIVED);
+            Bytes::from_static(b"document.addEventListener('DOMContentLoaded', () => { document.title = 'script ran'; });")
+        }
+        "/logo.png" => {
+            resp = resp
+                .header("content-type", "image/png")
+                .header("cache-control", LONG_LIVED);
+            Bytes::from_static(PNG_1X1)
         }
         _ => {
             return Response::builder()
@@ -210,8 +236,25 @@ fn respond(req: Request<Bytes>, hits: &Mutex<HashMap<String, usize>>) -> Respons
                 .unwrap();
         }
     }
-    resp.body(Full::new(Bytes::from(body))).unwrap()
+    resp.body(Full::new(body)).unwrap()
 }
+
+const LONG_LIVED: &str = "public, max-age=3600";
+
+// The empty icon keeps browsers from asking for `/favicon.ico`.
+const PAGE_HTML: &[u8] = b"<!doctype html><html><head><meta charset=utf-8><title>loading</title>\
+<link rel=icon href=\"data:,\">\
+<link rel=stylesheet href=/style.css><script src=/app.js></script></head>\
+<body><img src=/logo.png alt=''><p>local-proxy test page</p></body></html>";
+
+/// A 1x1 transparent PNG.
+const PNG_1X1: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
 
 // ---------------------------------------------------------------------------
 // Proxy
@@ -334,6 +377,23 @@ impl Proxy {
         std::fs::read_to_string(self.dir.join("proxy.log")).unwrap_or_default()
     }
 
+    /// The proxy's access log so far: one entry per request.
+    pub fn access_log(&self) -> Vec<Access> {
+        self.log()
+            .lines()
+            .filter_map(|line| {
+                let (_, entry) = line.split_once(" access] ")?;
+                let mut fields = entry.split(' ');
+                Some(Access {
+                    method: fields.next()?.to_string(),
+                    url: fields.next()?.to_string(),
+                    status: fields.next()?.parse().ok()?,
+                    cache: fields.next()?.to_string(),
+                })
+            })
+            .collect()
+    }
+
     pub fn ca_pem(&self) -> Vec<u8> {
         std::fs::read(self.dir.join("ca").join("ca.crt")).unwrap()
     }
@@ -370,12 +430,22 @@ impl Drop for Proxy {
     }
 }
 
-fn free_port() -> u16 {
+pub fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .port()
+}
+
+/// One line of the proxy's access log.
+#[derive(Debug, Clone)]
+pub struct Access {
+    pub method: String,
+    pub url: String,
+    pub status: u16,
+    /// The `x-cache-status` the request got: `hit`, `miss`, …
+    pub cache: String,
 }
 
 // ---------------------------------------------------------------------------

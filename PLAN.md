@@ -510,6 +510,28 @@ Each phase ends with a working build and tests.
     - bypass passthrough
     - absolute-form request reaches the origin in origin-form
     - Host/SNI mismatch gives 421
+- **Headless browser** (`tests/browser.rs`): Firefox is driven over
+  WebDriver BiDi, with a fresh profile that trusts the proxy's CA (NSS
+  `certutil`). A page with a stylesheet, a script and an image
+  (`max-age=3600`) is visited twice. The test checks four things:
+  - it renders on both visits;
+  - on each visit, Firefox fetches every file from the network, never from
+    its own cache;
+  - every network response carries `no-store`;
+  - the proxy logs miss then hit for each file, and the origin sees each
+    file once.
+
+  A control test visits the origin directly and shows that the same
+  Firefox does cache those files, so the first test is not passing by
+  accident. Two Firefox behaviours that are not HTTP caching showed up
+  while writing it:
+  - within a single page, Firefox may reuse an image the page has just
+    loaded (reported as `fromCache`, with no response headers);
+  - its favicon code re-requests `/favicon.ico` on its own and reuses the
+    404 answer.
+
+  The test page declares an empty icon, and only the first fetch of each
+  file per visit is checked.
 - **Manual**: Firefox and Chromium pointed at the proxy, with the CA
   imported. Browse common sites and check the DevTools Network "Size"
   column.

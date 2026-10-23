@@ -41,3 +41,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 tokio-openssl = "0.6"
 tempfile = "3"
+# Drives a headless Firefox over WebDriver BiDi (tests/browser.rs).
+tokio-tungstenite = "0.30"
+futures-util = "0.3"
+serde_json = "1"
