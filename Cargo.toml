@@ -1,0 +1,43 @@
+[package]
+name = "local-proxy"
+version = "0.1.0"
+edition = "2024"
+# let-chains (`if a && let Some(b) = c`) need 1.88.
+rust-version = "1.88"
+description = "A local HTTP(S) proxy that caches on disk so the browser does not have to"
+publish = false
+
+[dependencies]
+# Pingora 0.9: the release line durable-cache supports. openssl is the TLS
+# backend because it is the one with a certificate callback, which the
+# interception of HTTPS needs (PLAN.md §3, finding 6).
+pingora = { version = "0.9", features = ["proxy", "cache", "openssl"] }
+durable-cache = "0.1"
+# The same openssl crate pingora links; used directly for the parts pingora
+# does not re-export (asn1, bn, ec), to mint certificates.
+openssl = "0.10"
+async-trait = "0.1"
+httpdate = "1"
+# Below 1.54: tokio 1.54.0 made `BufReader::with_capacity(0, ..)` panic, and
+# pingora-core 0.9.0 creates every accepted TCP stream that way
+# (protocols/l4/stream.rs), so every connection would crash. Lift the cap
+# once a pingora release no longer does that.
+tokio = { version = ">=1.40, <1.54", features = ["net", "io-util", "rt", "time", "sync", "fs", "macros"] }
+http = "1"
+httparse = "1"
+bytes = "1"
+lru = "0.19"
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+log = "0.4"
+env_logger = "0.11"
+anyhow = "1"
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = ">=1.40, <1.54", features = ["macros", "rt-multi-thread", "process"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+tokio-openssl = "0.6"
+tempfile = "3"
