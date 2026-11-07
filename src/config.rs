@@ -1,6 +1,6 @@
 //! Command line and run-time settings.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
@@ -44,11 +44,23 @@ pub enum CaAction {
     Regenerate,
 }
 
+/// The TCP address used when neither `--listen` nor `--socket` is given.
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:3128";
+
 #[derive(Args)]
 pub struct RunArgs {
-    /// The address browsers connect to.
-    #[arg(long, default_value = "127.0.0.1:3128")]
-    pub listen: SocketAddr,
+    /// The TCP address browsers connect to, as an HTTP proxy (or SOCKS5).
+    /// Defaults to 127.0.0.1:3128, unless --socket is given: then there is
+    /// no TCP listener unless this option asks for one.
+    #[arg(long)]
+    pub listen: Option<SocketAddr>,
+
+    /// Also, or instead, listen on this Unix socket, as a SOCKS5 proxy: the
+    /// only kind of proxy Firefox can use on a socket. Only programs of the
+    /// user running the proxy can connect. For example
+    /// `$XDG_RUNTIME_DIR/local-proxy/proxy.sock`.
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
 
     /// The cache directory, created if it does not exist.
     #[arg(long, default_value_os_t = default_cache_dir())]
@@ -92,6 +104,12 @@ pub struct RunArgs {
     #[arg(long)]
     pub no_intercept: bool,
 
+    /// Remove YouTube's ads: the video ads before, during and after videos,
+    /// and the ads in the home page, search results and related videos.
+    /// Needs YouTube's HTTPS to be intercepted (the default).
+    #[arg(long)]
+    pub no_ads: bool,
+
     /// Worker threads. Defaults to the number of CPUs. Ignored when a
     /// configuration file is given with `-c`.
     #[arg(long)]
@@ -107,10 +125,26 @@ pub struct RunArgs {
     #[arg(long, hide = true)]
     pub upstream_ca_file: Option<PathBuf>,
 
+    /// Connect to this address for this host (`HOST=IP`) instead of looking
+    /// it up. Meant for tests.
+    #[arg(long, hide = true, value_parser = parse_resolve)]
+    pub resolve: Vec<(String, IpAddr)>,
+
     /// Pingora's own options: `-c` reads a configuration file, `-u` takes
     /// over the listening socket of a running instance, `-d` daemonizes.
     #[command(flatten)]
     pub server: Opt,
+}
+
+impl RunArgs {
+    /// The TCP listener's address, if there is one.
+    pub fn tcp_listen(&self) -> Option<SocketAddr> {
+        match (self.listen, &self.socket) {
+            (Some(listen), _) => Some(listen),
+            (None, Some(_)) => None,
+            (None, None) => Some(DEFAULT_LISTEN.parse().expect("a valid address")),
+        }
+    }
 }
 
 fn project_dirs() -> Option<directories::ProjectDirs> {
@@ -153,6 +187,16 @@ pub fn parse_size(s: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("size `{s}` is too large"))
 }
 
+fn parse_resolve(s: &str) -> Result<(String, IpAddr), String> {
+    let (host, ip) = s
+        .split_once('=')
+        .ok_or_else(|| format!("`{s}` is not HOST=IP"))?;
+    let ip = ip
+        .parse()
+        .map_err(|_| format!("invalid address in `{s}`"))?;
+    Ok((host.to_ascii_lowercase(), ip))
+}
+
 /// Which CONNECT tunnels are intercepted.
 #[derive(Clone, Debug)]
 pub struct TunnelPolicy {
@@ -189,6 +233,25 @@ impl TunnelPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_args(args: &[&str]) -> RunArgs {
+        let cli = Cli::try_parse_from(std::iter::once("local-proxy").chain(args.iter().copied()))
+            .unwrap();
+        cli.run
+    }
+
+    #[test]
+    fn listeners() {
+        let default = DEFAULT_LISTEN.parse().ok();
+        assert_eq!(run_args(&[]).tcp_listen(), default);
+        assert_eq!(run_args(&["--socket", "/run/p.sock"]).tcp_listen(), None);
+        let both = run_args(&["--socket", "/run/p.sock", "--listen", "127.0.0.1:3130"]);
+        assert_eq!(both.tcp_listen(), "127.0.0.1:3130".parse().ok());
+        assert_eq!(
+            run_args(&["--listen", "[::1]:3128"]).tcp_listen(),
+            "[::1]:3128".parse().ok()
+        );
+    }
 
     #[test]
     fn sizes() {

@@ -1,5 +1,8 @@
 //! A headless Firefox through the proxy: the page renders, the browser
-//! caches nothing, and the proxy caches everything (PLAN.md §8).
+//! caches nothing, and the proxy caches everything (PLAN.md §8), through
+//! the HTTP proxy and through the Unix socket (SOCKS5). One more test,
+//! ignored by default because it needs the internet, plays YouTube videos
+//! through `--no-ads`.
 //!
 //! Firefox is driven over WebDriver BiDi, which it serves itself when
 //! started with `--remote-debugging-port`; no geckodriver is needed. The
@@ -10,6 +13,7 @@
 mod support;
 
 use std::fs;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -19,7 +23,7 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use support::{Origin, Proxy};
+use support::{Listen, Origin, Proxy};
 
 /// What the test page loads besides itself, all `max-age=3600`.
 const SUBRESOURCES: [&str; 3] = ["/style.css", "/app.js", "/logo.png"];
@@ -35,7 +39,38 @@ async fn firefox_caches_nothing_and_the_proxy_everything() {
     let Some(tools) = Tools::find() else { return };
     let origin = Origin::start().await;
     let proxy = Proxy::start(&origin, &[]).await;
-    let mut firefox = Firefox::launch(&tools, Some(proxy.port), &[&proxy.ca_pem()]).await;
+    let mut firefox = Firefox::launch(&tools, Via::HttpProxy(proxy.port), &[&proxy.ca_pem()]).await;
+    caches_nothing_and_the_proxy_everything(&mut firefox, &proxy, &origin).await;
+}
+
+/// The same through the Unix socket, as Firefox uses it with the user
+/// service: as a SOCKS5 proxy, the only kind it can use on a socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn firefox_through_the_unix_socket() {
+    let Some(tools) = Tools::find() else { return };
+    let origin = Origin::start().await;
+    let proxy = Proxy::start_listening(&origin, Listen::SocketOnly, &[]).await;
+    let socket = proxy.socket();
+    let mut firefox = Firefox::launch(&tools, Via::Socket(&socket), &[&proxy.ca_pem()]).await;
+    caches_nothing_and_the_proxy_everything(&mut firefox, &proxy, &origin).await;
+
+    // The proxy's own pages, through the socket too.
+    firefox.navigate("http://local-proxy/").await;
+    assert_eq!(
+        firefox
+            .evaluate("document.querySelector('h1').textContent")
+            .await,
+        "local-proxy"
+    );
+}
+
+/// Visit a page twice: it renders each time, Firefox fetches everything from
+/// the network, and the proxy serves the second visit from its cache.
+async fn caches_nothing_and_the_proxy_everything(
+    firefox: &mut Firefox,
+    proxy: &Proxy,
+    origin: &Origin,
+) {
     let base = format!("https://localhost:{}", origin.https_port);
 
     // Two visits to a page that shares its stylesheet, script and image.
@@ -52,7 +87,7 @@ async fn firefox_caches_nothing_and_the_proxy_everything() {
         firefox.settle().await;
     }
 
-    let log = wait_for_log(&proxy, |log| {
+    let log = wait_for_log(proxy, |log| {
         SUBRESOURCES.iter().all(|path| {
             log.iter()
                 .filter(|a| a.url == format!("{base}{path}"))
@@ -111,7 +146,7 @@ async fn firefox_caches_nothing_and_the_proxy_everything() {
 async fn firefox_caches_when_it_talks_to_the_origin_directly() {
     let Some(tools) = Tools::find() else { return };
     let origin = Origin::start().await;
-    let mut firefox = Firefox::launch(&tools, None, &[&origin.ca_pem]).await;
+    let mut firefox = Firefox::launch(&tools, Via::Direct, &[&origin.ca_pem]).await;
     let base = format!("https://localhost:{}", origin.https_port);
 
     for visit in 1..=2 {
@@ -132,6 +167,87 @@ async fn firefox_caches_when_it_talks_to_the_origin_directly() {
             1,
             "{path}: Firefox fetched it again instead of using its cache"
         );
+    }
+}
+
+/// Real YouTube through `--no-ads`: videos play, and no ad plays before
+/// them, whether a video is opened directly (its ads come in the watch
+/// page) or from a link in the page (they come from the web app's API).
+/// YouTube changes often; this checks that the proxy still finds its ads.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the internet: cargo test --test browser -- --ignored"]
+async fn youtube_plays_without_ads() {
+    let Some(tools) = Tools::find() else { return };
+    // Through the socket, as with the user service.
+    let proxy = Proxy::start_for_internet(Listen::SocketOnly, &["--no-ads"]).await;
+    let socket = proxy.socket();
+    let mut firefox = Firefox::launch(&tools, Via::Socket(&socket), &[&proxy.ca_pem()]).await;
+
+    // Without --no-ads, the second one played a pre-roll ad when this test
+    // was written.
+    for video in ["kJQP7kiw5Fk", "fJ9rUzIMcZQ"] {
+        firefox
+            .navigate(&format!("https://www.youtube.com/watch?v={video}"))
+            .await;
+        plays_without_ads(&mut firefox, video).await;
+    }
+    for _ in 0..3 {
+        let video = firefox.evaluate(CLICK_RELATED_VIDEO).await;
+        assert_ne!(video, "none", "no related video to click");
+        plays_without_ads(&mut firefox, &video).await;
+    }
+
+    // The ads were there to remove.
+    let log = proxy.log();
+    assert!(
+        log.lines()
+            .any(|line| line.ends_with(" ads-removed") && line.contains("/watch?v=")),
+        "no watch page had ads to remove\n{log}"
+    );
+}
+
+/// Clicks a link to another video in the page; the video's id.
+const CLICK_RELATED_VIDEO: &str = "(() => {
+    const current = new URLSearchParams(location.search).get('v');
+    const link = [...document.querySelectorAll('a[href*=\"/watch?v=\"]')]
+        .find(a => a.offsetParent && !a.closest('#player')
+            && new URL(a.href).searchParams.get('v') !== current);
+    if (!link) return 'none';
+    link.click();
+    return new URL(link.href).searchParams.get('v');
+})()";
+
+/// The player's state: whether it shows an ad, the video it plays and how
+/// far, and the ads its response announces.
+const PLAYER_STATE: &str = "(() => {
+    const player = document.querySelector('#movie_player');
+    const video = document.querySelector('video');
+    if (!player || !player.getVideoData || !video) return JSON.stringify({});
+    const response = player.getPlayerResponse() || {};
+    return JSON.stringify({
+        ad: player.classList.contains('ad-showing'),
+        video: player.getVideoData().video_id,
+        time: video.currentTime,
+        announced: ['adPlacements', 'adSlots', 'playerAds'].filter(k => response[k]),
+    });
+})()";
+
+/// Wait until `video` has played for a few seconds, checking that no ad
+/// shows or is announced meanwhile.
+async fn plays_without_ads(firefox: &mut Firefox, video: &str) {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let state: Value = serde_json::from_str(&firefox.evaluate(PLAYER_STATE).await).unwrap();
+        assert_ne!(state["ad"], true, "{video}: an ad is showing: {state}");
+        assert!(
+            state["announced"].as_array().is_none_or(Vec::is_empty),
+            "{video}: the player has ads to play: {state}"
+        );
+        if state["video"] == video && state["time"].as_f64().unwrap_or(0.0) >= 3.0 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{video} did not play: {state}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -219,7 +335,18 @@ user_pref("network.trr.mode", 5);
 user_pref("security.OCSP.enabled", 0);
 user_pref("extensions.update.enabled", false);
 user_pref("browser.newtabpage.enabled", false);
+user_pref("media.autoplay.default", 0);
+user_pref("media.autoplay.blocking_policy", 0);
 "#;
+
+/// How Firefox reaches the origins.
+enum Via<'a> {
+    Direct,
+    /// The proxy's TCP port, as an HTTP proxy for HTTP and HTTPS.
+    HttpProxy(u16),
+    /// The proxy's Unix socket, as a SOCKS5 proxy.
+    Socket(&'a Path),
+}
 
 struct Firefox {
     child: Child,
@@ -234,8 +361,8 @@ struct Firefox {
 
 impl Firefox {
     /// Start a headless Firefox with a fresh profile that trusts `cas`,
-    /// going through the proxy on `proxy_port` if given.
-    async fn launch(tools: &Tools, proxy_port: Option<u16>, cas: &[&[u8]]) -> Firefox {
+    /// going `via` the proxy or not.
+    async fn launch(tools: &Tools, via: Via<'_>, cas: &[&[u8]]) -> Firefox {
         let profile = tempfile::tempdir().unwrap();
         let db = format!("sql:{}", profile.path().display());
         certutil(&["-N", "-d", &db, "--empty-password"]);
@@ -257,8 +384,8 @@ impl Firefox {
         }
 
         let mut prefs = BASE_PREFS.to_string();
-        match proxy_port {
-            Some(port) => prefs.push_str(&format!(
+        match via {
+            Via::HttpProxy(port) => prefs.push_str(&format!(
                 r#"
 user_pref("network.proxy.type", 1);
 user_pref("network.proxy.http", "127.0.0.1");
@@ -269,7 +396,26 @@ user_pref("network.proxy.no_proxies_on", "");
 user_pref("network.proxy.allow_hijacking_localhost", true);
 "#
             )),
-            None => prefs.push_str("user_pref(\"network.proxy.type\", 0);\n"),
+            // What README.md tells users to set, plus the two that let
+            // Firefox proxy `localhost`, where the test origin is.
+            Via::Socket(socket) => prefs.push_str(&format!(
+                r#"
+user_pref("network.proxy.type", 1);
+user_pref("network.proxy.share_proxy_settings", false);
+user_pref("network.proxy.http", "");
+user_pref("network.proxy.http_port", 0);
+user_pref("network.proxy.ssl", "");
+user_pref("network.proxy.ssl_port", 0);
+user_pref("network.proxy.socks", "file://{}");
+user_pref("network.proxy.socks_port", 0);
+user_pref("network.proxy.socks_version", 5);
+user_pref("network.proxy.socks5_remote_dns", true);
+user_pref("network.proxy.no_proxies_on", "");
+user_pref("network.proxy.allow_hijacking_localhost", true);
+"#,
+                socket.display()
+            )),
+            Via::Direct => prefs.push_str("user_pref(\"network.proxy.type\", 0);\n"),
         }
         fs::write(profile.path().join("user.js"), prefs).unwrap();
 

@@ -34,12 +34,22 @@ How it works, and why, is in [PLAN.md](PLAN.md).
   changed, that costs a `304`.
 - **HTTP/2** is used with the browser inside intercepted tunnels, and with
   origins that support it.
+- **Two ways in:** an HTTP proxy on a TCP port, and a SOCKS5 proxy on a Unix
+  socket (`--socket`), which only your own programs can use. Firefox can
+  use either; Chromium only the TCP port. The user service uses the socket.
+- **YouTube ads** go away with `--no-ads`: the video ads before and during
+  videos, and the ads in the home page, search results and related videos.
+  The proxy removes them from the data YouTube sends the player and the
+  page, because video ads come from the same servers as the videos and
+  cannot be blocked by host.
 
 ## Requirements
 
 - Linux (durable-cache relies on Linux file APIs) and a local file system for
   the cache directory.
-- Rust 1.88 or newer. OpenSSL is built from source as part of the build.
+- Rust 1.88 or newer, a C compiler, `make`, `cmake` and `perl`. OpenSSL,
+  zlib-ng and zstd are built from source as part of the build. On Debian,
+  see "Installing as a user service" below.
 
 ## Running it
 
@@ -50,13 +60,16 @@ cargo build --release
 
 On first start it creates the CA in `~/.local/share/local-proxy/` (`ca.crt`,
 and `ca.key` readable only by you). It then listens on `127.0.0.1:3128` and
-caches in `~/.cache/local-proxy/` (10 GiB by default).
+caches in `~/.cache/local-proxy/` (10 GiB by default). With
+`--socket "$XDG_RUNTIME_DIR/local-proxy/proxy.sock"` it listens on that Unix
+socket instead, as the user service does.
 
 Common options (`--help` lists them all):
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--listen ADDR` | `127.0.0.1:3128` | Where browsers connect. A non-loopback address also needs `--allow-remote`. |
+| `--listen ADDR` | `127.0.0.1:3128`, none with `--socket` | The TCP address browsers connect to, as an HTTP proxy. A non-loopback address also needs `--allow-remote`. |
+| `--socket PATH` | none | A Unix socket browsers connect to, as a SOCKS5 proxy. Only your own programs can connect. Without `--listen`, there is no TCP port. |
 | `--cache-dir DIR` | `~/.cache/local-proxy` | The cache. |
 | `--cache-size SIZE` | `10G` | Beyond this, the least recently used objects are evicted. |
 | `--max-object-size SIZE` | `512M` | Larger responses are passed through, not stored. |
@@ -64,15 +77,118 @@ Common options (`--help` lists them all):
 | `--bypass HOSTS` | none | Hosts never intercepted, e.g. `--bypass '*.mybank.example,pinned.example'`. |
 | `--intercept-ports PORTS` | every port | Only intercept tunnels to these ports. |
 | `--no-intercept` | off | Never intercept HTTPS: only plain HTTP is cached. |
+| `--no-ads` | off | Remove YouTube's ads (see "What it does"). YouTube must be intercepted, which is the default. |
 | `--ca-dir DIR` | `~/.local/share/local-proxy` | Where the CA lives. |
 
 Log output goes to stderr. `RUST_LOG=info` (the default) prints one access
 line per request with its cache status, and `RUST_LOG=debug` prints more.
 Stop the proxy with Ctrl+C. pingora's own options also work: `-d` runs it in
 the background, `-c FILE` reads a [pingora configuration file], and `-u`
-takes over the socket of a running instance (hot upgrade).
+takes over the listening sockets of a running instance (hot upgrade).
 
 [pingora configuration file]: https://github.com/cloudflare/pingora/blob/main/docs/user_guide/conf.md
+
+For everyday use, install it as a user service instead (next section).
+
+## Installing as a user service (Debian)
+
+A systemd *user* service runs the proxy as you. It starts when you log in
+and stops when you log out, with your own cache, CA and settings. Nothing
+is installed system-wide, and root is only needed for the build tools.
+These steps are for Debian 13. Other distributions with systemd work the
+same way once the build tools are installed.
+
+1. **Install the build tools.** Debian 13's own Rust (1.85) is too old, so
+   Rust comes from `rustup`. `libnss3-tools` provides `certutil`, used to
+   trust the CA in Chromium.
+   ```bash
+   sudo apt install git build-essential cmake perl rustup libnss3-tools
+   rustup default stable
+   ```
+2. **Build it and install it** in `~/.local/bin`. Keep the clone for
+   updates. The first build takes a few minutes.
+   ```bash
+   git clone https://github.com/lmalheiro/local-proxy.git ~/.local/src/local-proxy
+   cd ~/.local/src/local-proxy
+   cargo install --locked --path . --root ~/.local
+   ```
+3. **Install the service and start it.** It listens on a Unix socket,
+   `/run/user/<your uid>/local-proxy/proxy.sock`, and on no TCP port.
+   ```bash
+   install -Dm644 contrib/systemd/local-proxy.service ~/.config/systemd/user/local-proxy.service
+   systemctl --user daemon-reload
+   systemctl --user enable --now local-proxy
+   ```
+4. **Set up Firefox** as described in "Setting up the browsers" below:
+   import the CA, created on the first start as
+   `~/.local/share/local-proxy/ca.crt`, and use the socket as its SOCKS
+   proxy.
+
+**Options** go in `~/.config/local-proxy/options.env`, on one line:
+
+```bash
+mkdir -p ~/.config/local-proxy
+echo 'LOCAL_PROXY_OPTIONS="--no-ads --cache-size 20G"' > ~/.config/local-proxy/options.env
+systemctl --user restart local-proxy
+```
+
+The line is split at spaces, so an option's value cannot contain one. The
+same file can also set `RUST_LOG=warn`, which leaves out the access log.
+For a browser that cannot use the socket, such as Chromium, add a TCP port
+as well: `--listen 127.0.0.1:3128`.
+
+**Day to day:**
+
+| To | Run |
+|---|---|
+| See whether it runs | `systemctl --user status local-proxy` |
+| Follow its log | `journalctl --user -u local-proxy -f` |
+| Restart it | `systemctl --user restart local-proxy` |
+| Stop it until the next login | `systemctl --user stop local-proxy` |
+| Stop starting it at login | `systemctl --user disable local-proxy` |
+
+While it is stopped, browsers set to use it cannot load pages. Debian adds
+`~/.local/bin` to your `PATH` at the next login, after which commands such
+as `local-proxy ca path` work.
+
+**Updating** keeps the cache and the CA:
+
+```bash
+cd ~/.local/src/local-proxy
+git pull
+cargo install --locked --path . --root ~/.local
+install -Dm644 contrib/systemd/local-proxy.service ~/.config/systemd/user/local-proxy.service
+systemctl --user daemon-reload
+systemctl --user restart local-proxy
+```
+
+**Uninstalling:**
+
+```bash
+systemctl --user disable --now local-proxy
+rm ~/.config/systemd/user/local-proxy.service
+systemctl --user daemon-reload
+cargo uninstall --root ~/.local local-proxy
+rm -rf ~/.cache/local-proxy             # the cache
+rm -rf ~/.local/share/local-proxy       # the CA
+rm -rf ~/.config/local-proxy ~/.local/src/local-proxy
+```
+
+Then remove the CA from the browsers and set them back to connect
+directly.
+
+Good to know:
+
+- **Logged out:** the service only runs while you are logged in. If you
+  want it to keep running without a session, run `loginctl enable-linger`;
+  browsers do not need that.
+- **Stopping:** the service is stopped with SIGINT. pingora's usual
+  SIGTERM would wait five minutes for the browsers' open connections, and
+  make logging out hang.
+- **Several users on one machine:** each user's socket is their own, and
+  only that user's programs can connect to it. A TCP port added with
+  `--listen` is different: each user needs their own port, and anyone
+  logged in to the machine can use it.
 
 ## Setting up the browsers
 
@@ -86,14 +202,38 @@ takes over the socket of a running instance (hot upgrade).
      certutil -d sql:$HOME/.pki/nssdb -A -t "C,," -n local-proxy -i ~/.local/share/local-proxy/ca.crt
      ```
 2. **Point the browser at the proxy.**
-   - **Firefox:** Settings → General → Network Settings → Manual proxy
-     configuration: HTTP proxy `127.0.0.1`, port `3128`, and tick "Also use
-     this proxy for HTTPS".
-   - **Chromium / Chrome:** start it with `--proxy-server=127.0.0.1:3128`, or
-     set the system proxy. Either browser can also use the PAC file at
+   - **Firefox, through the socket** (the user service, or `--socket`):
+     Firefox can only use a Unix socket as a SOCKS proxy, and its settings
+     page cannot name one, so the settings go in the profile's `user.js`.
+     Find the profile folder in `about:profiles` ("Root Directory"), then
+     run, with Firefox closed:
+     ```bash
+     profile=~/.mozilla/firefox/xxxxxxxx.default-esr   # your profile folder
+     cat >> "$profile/user.js" <<EOF
+     user_pref("network.proxy.type", 1);
+     user_pref("network.proxy.share_proxy_settings", false);
+     user_pref("network.proxy.http", "");
+     user_pref("network.proxy.http_port", 0);
+     user_pref("network.proxy.ssl", "");
+     user_pref("network.proxy.ssl_port", 0);
+     user_pref("network.proxy.socks", "file:///run/user/$(id -u)/local-proxy/proxy.sock");
+     user_pref("network.proxy.socks_port", 0);
+     user_pref("network.proxy.socks_version", 5);
+     user_pref("network.proxy.socks5_remote_dns", true);
+     EOF
+     ```
+     Firefox applies `user.js` at every start, over its own settings. To
+     go back, delete these lines and set the proxy in Settings again.
+   - **Firefox, through the TCP port:** Settings → General → Network
+     Settings → Manual proxy configuration: HTTP proxy `127.0.0.1`, port
+     `3128`, and tick "Also use this proxy for HTTPS".
+   - **Chromium / Chrome** (TCP port only): start it with
+     `--proxy-server=127.0.0.1:3128`, or set the system proxy. With a TCP
+     port, either browser can also use the PAC file at
      <http://local-proxy/proxy.pac>.
-3. **Check it:** <http://local-proxy/> shows the proxy's status and its hit
-   counts. In DevTools → Network, responses carry `x-cache-status`, and none
+3. **Check it:** <http://local-proxy/> shows the proxy's status: hit
+   counts, what the cache holds against its size limit, and what it has
+   evicted. In DevTools → Network, responses carry `x-cache-status`, and none
    come "(disk cache)" or "(memory cache)" anymore.
 
 `local-proxy ca path` prints where the certificate is, and `local-proxy ca
@@ -119,8 +259,10 @@ person.**
   is created with mode `0600` and never leaves the machine. If it may have
   leaked, run `local-proxy ca regenerate`, then remove the old certificate
   from the browsers and import the new one.
-- The proxy only accepts connections from this machine unless
-  `--allow-remote` is given.
+- The proxy only accepts TCP connections from this machine unless
+  `--allow-remote` is given. On its Unix socket it only accepts your own
+  programs: only you can connect to the socket (mode `0600`, in a `0700`
+  directory), and the proxy also checks the connecting process's user.
 - It always checks origin certificates against the system trust store, so a
   bad origin certificate becomes a `502`. It is never hidden behind the
   proxy's own certificate.
@@ -138,6 +280,10 @@ person.**
   outside the HTTP cache, whatever the headers say.
 - **Range requests:** these do not fill the cache. A media file is stored
   once something fetches it whole.
+- **YouTube ads:** `--no-ads` follows how YouTube describes its ads today,
+  and YouTube changes that often. Ads that YouTube splices into the video
+  stream itself cannot be removed. The pages YouTube ads are removed from
+  are not cached, and are fetched from YouTube uncompressed.
 - **Version pins:** durable-cache supports the pingora 0.9 line only.
   `tokio` is pinned below 1.54, because 1.54 crashes pingora 0.9.0 on every
   connection (see `Cargo.toml`).
@@ -164,6 +310,13 @@ They need Firefox and NSS's `certutil` (Debian: `firefox-esr`,
   those files, which shows the first test would notice if browser caching
   happened.
 
+The first check runs a second time with Firefox using the proxy's Unix
+socket as its SOCKS proxy, with the `user.js` settings shown above.
+
+A third browser test plays real YouTube videos through `--no-ads` and
+checks that no ad plays. It needs the internet, so it only runs when asked
+for: `cargo test --test browser -- --ignored`.
+
 The end-to-end tests (`tests/e2e.rs`) start the real binary between a client
 and a local origin, over both HTTP and HTTPS. They check the following:
 
@@ -173,3 +326,6 @@ and a local origin, over both HTTP and HTTPS. They check the following:
 - both cache modes
 - the cache surviving a crash
 - bypass, the `Host` check inside tunnels, and size limits
+- `--no-ads` on a local stand-in for YouTube
+- SOCKS5 over the Unix socket: HTTPS and plain HTTP, the socket's
+  permissions, and the socket on its own

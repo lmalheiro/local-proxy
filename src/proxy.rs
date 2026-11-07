@@ -1,7 +1,7 @@
 //! The HTTP side of the proxy: routing, the cache, and the rewrite that
 //! keeps the browser from caching (PLAN.md §5.3–§5.8).
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -9,19 +9,22 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use durable_cache::FsCache;
 use http::HeaderValue;
-use http::header::{HOST, SET_COOKIE, UPGRADE};
+use http::header::{ACCEPT_ENCODING, HOST, SET_COOKIE, UPGRADE};
 use pingora::cache::eviction::simple_lru::Manager;
 use pingora::cache::filters::request_cacheable;
 use pingora::cache::key::HashBinary;
 use pingora::cache::lock::CacheKeyLockImpl;
 use pingora::cache::{CacheKey, CacheMeta, CachePhase, ForcedFreshness, HitHandler, RespCacheable};
 use pingora::http::{RequestHeader, ResponseHeader};
+use pingora::modules::http::HttpModules;
+use pingora::modules::http::compression::ResponseCompressionBuilder;
 use pingora::protocols::tls::CaType;
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorType, Result};
 
 use crate::admin;
+use crate::ads;
 use crate::cache_policy::{self, CacheMode};
 use crate::target::{
     ADMIN_HOST, Scheme, Target, TunnelInfo, is_own_address, parse_absolute_form, split_authority,
@@ -37,8 +40,13 @@ pub struct ProxySettings {
     pub lock: &'static CacheKeyLockImpl,
     pub max_object_size: usize,
     pub mode: CacheMode,
-    pub listen: SocketAddr,
+    /// The TCP listener's address, if there is one.
+    pub listen: Option<SocketAddr>,
     pub upstream_ca: Option<Arc<CaType>>,
+    /// Remove YouTube's ads (`--no-ads`).
+    pub no_ads: bool,
+    /// Addresses to use instead of looking these hosts up (tests).
+    pub resolve: Vec<(String, IpAddr)>,
     pub admin: admin::Info,
 }
 
@@ -48,6 +56,8 @@ pub struct Stats {
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub revalidated: AtomicU64,
+    /// Responses that YouTube ads were removed from.
+    pub ads_removed: AtomicU64,
 }
 
 pub struct LocalProxy {
@@ -67,9 +77,10 @@ impl LocalProxy {
     fn route(&self, session: &Session) -> Route {
         let req = session.req_header();
 
-        // Inside an intercepted tunnel: the request must name the tunnel's
-        // host, or one origin could fill another's cache entries.
-        if let Some(tunnel) = tunnel_info(session) {
+        // Inside a tunnel (intercepted TLS, or plain HTTP through SOCKS): the
+        // request must name the tunnel's host, or one origin could fill
+        // another's cache entries.
+        if let Some((tunnel, scheme)) = tunnel_info(session) {
             let authority = req
                 .uri
                 .authority()
@@ -78,17 +89,18 @@ impl LocalProxy {
             let Some((host, port)) = authority.and_then(split_authority) else {
                 return Route::Reject(400);
             };
-            if host != tunnel.host || port.unwrap_or(443) != tunnel.port {
+            if host != tunnel.host || port.unwrap_or(scheme.default_port()) != tunnel.port {
                 return Route::Reject(421);
             }
-            return Route::Origin(
-                Target {
-                    scheme: Scheme::Https,
-                    host,
-                    port: tunnel.port,
-                },
-                None,
-            );
+            let target = Target {
+                scheme,
+                host,
+                port: tunnel.port,
+            };
+            if self.is_admin(&target) {
+                return Route::Admin;
+            }
+            return Route::Origin(target, None);
         }
 
         // A proxy request: `GET http://host/path`.
@@ -107,7 +119,9 @@ impl LocalProxy {
         if target.host == ADMIN_HOST {
             return true;
         }
-        let listen = self.settings.listen;
+        let Some(listen) = self.settings.listen else {
+            return false;
+        };
         target.port == listen.port()
             && (target.host == "localhost"
                 || target
@@ -117,6 +131,10 @@ impl LocalProxy {
     }
 
     async fn resolve(&self, target: &Target) -> Result<SocketAddr> {
+        let host = target.host.to_ascii_lowercase();
+        if let Some((_, ip)) = self.settings.resolve.iter().find(|(h, _)| *h == host) {
+            return Ok(SocketAddr::new(*ip, target.port));
+        }
         let addrs = tokio::net::lookup_host((target.host.as_str(), target.port))
             .await
             .map_err(|e| {
@@ -130,7 +148,9 @@ impl LocalProxy {
         // address but no working IPv6 route is more common than the reverse.
         let mut chosen: Option<SocketAddr> = None;
         for addr in addrs {
-            if is_own_address(self.settings.listen, addr) {
+            if let Some(listen) = self.settings.listen
+                && is_own_address(listen, addr)
+            {
                 return Error::e_explain(
                     ErrorType::HTTPStatus(508),
                     format!("{target} is this proxy"),
@@ -159,14 +179,25 @@ enum Route {
     Reject(u16),
 }
 
-/// The tunnel an intercepted request arrived through.
-fn tunnel_info(session: &Session) -> Option<&TunnelInfo> {
-    session
-        .digest()?
+/// The tunnel a request arrived through, and the scheme of its requests: an
+/// intercepted TLS tunnel carries it in its TLS digest, a SOCKS tunnel with
+/// plain HTTP in its proxy digest.
+fn tunnel_info(session: &Session) -> Option<(&TunnelInfo, Scheme)> {
+    let digest = session.digest()?;
+    if let Some(tunnel) = digest
         .ssl_digest
+        .as_ref()
+        .and_then(|ssl| ssl.extension.get::<TunnelInfo>())
+    {
+        return Some((tunnel, Scheme::Https));
+    }
+    let tunnel = digest
+        .proxy_digest
         .as_ref()?
-        .extension
-        .get::<TunnelInfo>()
+        .user_data
+        .as_ref()?
+        .downcast_ref::<TunnelInfo>()?;
+    Some((tunnel, Scheme::Http))
 }
 
 #[derive(Default)]
@@ -176,6 +207,8 @@ pub struct Ctx {
     origin_form: Option<Vec<u8>>,
     /// Private mode: the origin's cookies, for the miss response (§5.6).
     set_cookies: Vec<HeaderValue>,
+    /// `--no-ads`: the response is cleaned of YouTube's ads (§5.12).
+    ads: Option<ads::Kind>,
 }
 
 impl Ctx {
@@ -194,10 +227,29 @@ impl ProxyHttp for LocalProxy {
         Ctx::default()
     }
 
+    fn init_downstream_modules(&self, modules: &mut HttpModules) {
+        // pingora's default: response compression, turned off.
+        modules.add_module(ResponseCompressionBuilder::enable(0));
+        if self.settings.no_ads {
+            modules.add_module(Box::new(ads::CleanerBuilder));
+        }
+    }
+
     async fn request_filter(&self, session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
         self.stats.requests.fetch_add(1, Ordering::Relaxed);
         match self.route(session) {
             Route::Origin(target, origin_form) => {
+                if self.settings.no_ads {
+                    let req = session.req_header();
+                    let path = origin_form.as_deref().unwrap_or(req.raw_path());
+                    ctx.ads = ads::kind_for(&target, req, path);
+                    if let Some(kind) = ctx.ads
+                        && let Some(cleaner) =
+                            session.downstream_modules_ctx.get_mut::<ads::Cleaner>()
+                    {
+                        cleaner.clean(kind);
+                    }
+                }
                 ctx.target = Some(target);
                 ctx.origin_form = origin_form;
                 Ok(false)
@@ -216,6 +268,11 @@ impl ProxyHttp for LocalProxy {
     fn request_cache_filter(&self, session: &mut Session, ctx: &mut Ctx) -> Result<()> {
         let req = session.req_header();
         if ctx.target.is_none() || !request_cacheable(req) || req.headers.contains_key(UPGRADE) {
+            return Ok(());
+        }
+        // A cleaned response is not the origin's, and is fetched
+        // uncompressed: it is not stored.
+        if ctx.ads.is_some() {
             return Ok(());
         }
         let s = &self.settings;
@@ -298,6 +355,11 @@ impl ProxyHttp for LocalProxy {
             upstream_request.set_raw_path(origin_form)?;
             upstream_request.insert_header(HOST, ctx.target()?.authority())?;
         }
+        // The proxy reads the body to clean it, so it asks for it
+        // uncompressed.
+        if ctx.ads.is_some() {
+            upstream_request.remove_header(&ACCEPT_ENCODING);
+        }
         Ok(())
     }
 
@@ -368,11 +430,21 @@ impl ProxyHttp for LocalProxy {
         };
         let method = session.req_header().method.as_str().to_owned();
         let cache = cache_policy::cache_status(&phase);
+        let ads_removed = session
+            .downstream_modules_ctx
+            .get::<ads::Cleaner>()
+            .is_some_and(|cleaner| cleaner.removed);
+        let note = if ads_removed {
+            self.stats.ads_removed.fetch_add(1, Ordering::Relaxed);
+            " ads-removed"
+        } else {
+            ""
+        };
         match error {
             Some(e) => {
-                log::info!(target: "access", "{method} {target}{path} {status} {cache} error: {e}")
+                log::info!(target: "access", "{method} {target}{path} {status} {cache}{note} error: {e}")
             }
-            None => log::info!(target: "access", "{method} {target}{path} {status} {cache}"),
+            None => log::info!(target: "access", "{method} {target}{path} {status} {cache}{note}"),
         }
     }
 }

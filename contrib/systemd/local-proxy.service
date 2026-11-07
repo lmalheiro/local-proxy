@@ -1,0 +1,42 @@
+# local-proxy as a systemd *user* service: it runs as you, from login to
+# logout, for your own browsers. README.md ("Installing as a user
+# service") explains how to install it as
+# ~/.config/systemd/user/local-proxy.service.
+#
+# It listens on a Unix socket, $XDG_RUNTIME_DIR/local-proxy/proxy.sock,
+# which Firefox uses as a SOCKS5 proxy. Only your own programs can connect
+# to it. There is no TCP port unless the options below add one with
+# --listen (for example for Chromium, which cannot use a socket).
+
+[Unit]
+Description=local-proxy, a caching HTTP(S) proxy for your browsers
+Documentation=https://github.com/lmalheiro/local-proxy
+
+[Service]
+Type=exec
+# Options, if any, go in this file as one line, for example
+#   LOCAL_PROXY_OPTIONS="--no-ads --cache-size 20G"
+# It can also set RUST_LOG (RUST_LOG=warn drops the access log).
+EnvironmentFile=-%h/.config/local-proxy/options.env
+ExecStart=%h/.local/bin/local-proxy --socket %t/local-proxy/proxy.sock $LOCAL_PROXY_OPTIONS
+# %t/local-proxy, private to you, made at start and removed at stop.
+RuntimeDirectory=local-proxy
+RuntimeDirectoryMode=0700
+# On SIGTERM, pingora waits five minutes for open connections, and
+# browsers always keep some open: stopping the service, logging out and
+# shutting down would hang. SIGINT stops it at once; the cache survives
+# that, as it survives a crash.
+KillSignal=SIGINT
+Restart=on-failure
+RestartSec=2
+
+# Sandboxing that works in a user service.
+NoNewPrivileges=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target

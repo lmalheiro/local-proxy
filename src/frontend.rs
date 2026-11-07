@@ -5,16 +5,24 @@
 //! terminated with a minted certificate and the requests inside go through
 //! the same HTTP proxy) or passed through untouched. Anything else is plain
 //! HTTP and goes straight to the HTTP proxy.
+//!
+//! A connection can also start with a SOCKS5 handshake, which is how Firefox
+//! uses a proxy on a Unix socket (PLAN.md §12). Its tunnel is handled as a
+//! `CONNECT`'s, except that plain HTTP can come through it too.
 
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use pingora::apps::{HttpPersistentSettings, HttpServerApp, ServerApp};
+use pingora::http::ResponseHeader;
 use pingora::protocols::http::ServerSession;
+use pingora::protocols::l4::socket::SocketAddr as PeerAddr;
 use pingora::protocols::l4::stream::Stream as L4Stream;
-use pingora::protocols::{GetSocketDigest, Stream};
+use pingora::protocols::raw_connect::ProxyDigest;
+use pingora::protocols::{GetProxyDigest, GetSocketDigest, Stream};
 use pingora::proxy::HttpProxy;
 use pingora::server::ShutdownWatch;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,7 +30,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::config::TunnelPolicy;
 use crate::mitm::Mitm;
 use crate::proxy::LocalProxy;
-use crate::target::{is_own_address, split_authority};
+use crate::socks::{self, Reply};
+use crate::target::{TunnelInfo, is_own_address, split_authority};
 
 /// How long an idle client connection is kept open between requests.
 const KEEPALIVE: Duration = Duration::from_secs(60);
@@ -30,6 +39,8 @@ const KEEPALIVE: Duration = Duration::from_secs(60);
 const TLS_START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long connecting a passed-through tunnel to its origin may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a SOCKS5 client has to say where it is going.
+const SOCKS_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest `CONNECT` request head accepted.
 const MAX_HEAD: usize = 16 * 1024;
 /// First byte of a TLS handshake record.
@@ -40,7 +51,8 @@ pub struct Frontend {
     mitm: Option<Mitm>,
     policy: TunnelPolicy,
     allow_remote: bool,
-    listen: SocketAddr,
+    /// The TCP listener's address, if there is one.
+    listen: Option<SocketAddr>,
 }
 
 impl Frontend {
@@ -49,7 +61,7 @@ impl Frontend {
         mitm: Option<Mitm>,
         policy: TunnelPolicy,
         allow_remote: bool,
-        listen: SocketAddr,
+        listen: Option<SocketAddr>,
     ) -> Self {
         Self {
             http,
@@ -76,21 +88,72 @@ impl Frontend {
             return;
         }
         // Only TLS can be intercepted; anything else goes through as is.
-        let mut first = [0u8; 1];
-        match tokio::time::timeout(TLS_START_TIMEOUT, client.read(&mut first)).await {
-            Ok(Ok(1)) => client.rewind(&first),
-            _ => return,
-        }
-        if first[0] != TLS_HANDSHAKE {
-            log::debug!("tunnel to {host}:{port} does not start with TLS; passing it through");
-            if let Some(origin) = self.connect_origin(&host, port).await {
-                splice(client, origin).await;
+        match first_byte(&mut client).await {
+            Some(TLS_HANDSHAKE) => self.intercept(client, &host, port, shutdown).await,
+            Some(_) => {
+                log::debug!("tunnel to {host}:{port} does not start with TLS; passing it through");
+                self.splice_to(client, &host, port).await;
             }
+            None => {}
+        }
+    }
+
+    /// Handle a SOCKS5 connection; it is the tunnel's from here on.
+    async fn socks(&self, mut client: L4Stream, shutdown: &ShutdownWatch) {
+        let (host, port) =
+            match tokio::time::timeout(SOCKS_TIMEOUT, socks::accept(&mut client)).await {
+                Ok(Ok(target)) => target,
+                Ok(Err(e)) => {
+                    log::info!("SOCKS handshake failed: {e}");
+                    return;
+                }
+                Err(_) => return,
+            };
+        // As for CONNECT, the origin is only reached once the browser's
+        // first bytes say how to treat the tunnel.
+        if socks::reply(&mut client, Reply::Succeeded).await.is_err() {
             return;
         }
+        let intercept = self.mitm.is_some() && self.policy.should_intercept(&host, port);
+        match first_byte(&mut client).await {
+            Some(TLS_HANDSHAKE) if intercept => self.intercept(client, &host, port, shutdown).await,
+            // Plain HTTP, which through an HTTP proxy would have come as
+            // absolute-form requests.
+            Some(b'A'..=b'Z') => self.plain_http(client, host, port, shutdown).await,
+            Some(_) => self.splice_to(client, &host, port).await,
+            None => {}
+        }
+    }
 
-        let mitm = self.mitm.as_ref().expect("checked above");
-        let tls = match mitm.accept(client, &host, port).await {
+    /// Serve the plain-HTTP requests of a SOCKS tunnel. They are in
+    /// origin-form, so the tunnel's target goes along with the stream, as
+    /// its proxy digest, to tell the HTTP proxy where they are going.
+    async fn plain_http(
+        &self,
+        mut client: L4Stream,
+        host: String,
+        port: u16,
+        shutdown: &ShutdownWatch,
+    ) {
+        let Ok(established) = ResponseHeader::build(200, None) else {
+            return;
+        };
+        let tunnel = TunnelInfo { host, port };
+        client.set_proxy_digest(ProxyDigest::new(
+            Box::new(established),
+            Some(Box::new(tunnel)),
+        ));
+        let stream: Stream = Box::new(client);
+        let _ = ServerApp::process_new(&self.http, stream, shutdown).await;
+    }
+
+    /// Terminate a tunnel's TLS with a minted certificate and serve the
+    /// requests inside it.
+    async fn intercept(&self, client: L4Stream, host: &str, port: u16, shutdown: &ShutdownWatch) {
+        let Some(mitm) = self.mitm.as_ref() else {
+            return;
+        };
+        let tls = match mitm.accept(client, host, port).await {
             Ok(tls) => tls,
             Err(e) => {
                 // Usually the browser does not trust the local CA yet.
@@ -101,6 +164,13 @@ impl Frontend {
         let stream: Stream = Box::new(tls);
         // pingora serves the requests inside the tunnel, keep-alive included.
         let _ = ServerApp::process_new(&self.http, stream, shutdown).await;
+    }
+
+    /// Connect an open tunnel to its origin and copy bytes both ways.
+    async fn splice_to(&self, client: L4Stream, host: &str, port: u16) {
+        if let Some(origin) = self.connect_origin(host, port).await {
+            splice(client, origin).await;
+        }
     }
 
     /// A tunnel the proxy does not look into.
@@ -134,20 +204,69 @@ impl Frontend {
     }
 
     fn is_self(&self, addr: SocketAddr) -> bool {
-        is_own_address(self.listen, addr)
+        self.listen
+            .is_some_and(|listen| is_own_address(listen, addr))
     }
 
+    /// TCP clients must be on this machine (unless `--allow-remote`); Unix
+    /// socket clients must be this user's programs.
     fn client_allowed(&self, client: &L4Stream) -> bool {
-        if self.allow_remote {
-            return true;
-        }
         let peer = client
             .get_socket_digest()
-            .and_then(|d| d.peer_addr().and_then(|a| a.as_inet()).copied());
+            .and_then(|d| d.peer_addr().cloned());
         match peer {
-            Some(addr) => addr.ip().is_loopback() || addr.ip().to_canonical().is_loopback(),
-            None => false,
+            Some(PeerAddr::Inet(addr)) => {
+                self.allow_remote
+                    || addr.ip().is_loopback()
+                    || addr.ip().to_canonical().is_loopback()
+            }
+            // A Unix socket client, whose address is unnamed: pingora
+            // reports none. On anything but a Unix socket, the kernel
+            // reports no user either, so this refuses it.
+            _ => {
+                let uid = peer_uid(client.as_raw_fd());
+                // SAFETY: geteuid has no preconditions and cannot fail.
+                let own = unsafe { libc::geteuid() };
+                if uid != Some(own) {
+                    log::warn!("refused a client of another user (uid {uid:?}) on the socket");
+                }
+                uid == Some(own)
+            }
         }
+    }
+}
+
+/// The user id of the process at the other end of a Unix socket.
+fn peer_uid(fd: std::os::fd::RawFd) -> Option<u32> {
+    let mut credentials = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: SO_PEERCRED writes a `ucred` into `credentials`, and `len`
+    // holds its size; both outlive the call.
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut credentials as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    (result == 0).then_some(credentials.uid)
+}
+
+/// The first byte of the tunnel's traffic, put back on the stream.
+async fn first_byte(client: &mut L4Stream) -> Option<u8> {
+    let mut first = [0u8; 1];
+    match tokio::time::timeout(TLS_START_TIMEOUT, client.read(&mut first)).await {
+        Ok(Ok(1)) => {
+            client.rewind(&first);
+            Some(first[0])
+        }
+        _ => None,
     }
 }
 
@@ -160,7 +279,7 @@ impl ServerApp for Frontend {
     ) -> Option<Stream> {
         let mut client = into_l4(stream)?;
         if !self.client_allowed(&client) {
-            log::warn!("refused a client that is not on this machine (see --allow-remote)");
+            log::warn!("refused a client that is not this machine's or this user's");
             return None;
         }
         let mut settings: Option<HttpPersistentSettings> = None;
@@ -179,6 +298,10 @@ impl ServerApp for Frontend {
             match head {
                 Ok(Ok(Head::Connect(authority))) => {
                     self.tunnel(client, &authority, shutdown).await;
+                    return None;
+                }
+                Ok(Ok(Head::Socks)) if !reused => {
+                    self.socks(client, shutdown).await;
                     return None;
                 }
                 Ok(Ok(Head::Http)) => {}
@@ -223,14 +346,17 @@ fn into_l4(stream: Stream) -> Option<L4Stream> {
 enum Head {
     /// A `CONNECT` with its target; its head has been consumed.
     Connect(String),
+    /// A SOCKS5 greeting; nothing has been consumed.
+    Socks,
     /// Anything else; nothing has been consumed.
     Http,
     /// A `CONNECT` that does not parse.
     Invalid,
 }
 
-/// Read enough of the next request to tell a `CONNECT` from anything else.
-/// Whatever is not part of a `CONNECT` head is put back on the stream.
+/// Read enough of the next request to tell a `CONNECT` or a SOCKS5
+/// greeting from anything else. Whatever is not part of a `CONNECT` head is
+/// put back on the stream.
 async fn read_head(client: &mut L4Stream) -> std::io::Result<Head> {
     const CONNECT: &[u8] = b"CONNECT ";
     let mut buf = Vec::with_capacity(512);
@@ -241,6 +367,10 @@ async fn read_head(client: &mut L4Stream) -> std::io::Result<Head> {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
         buf.extend_from_slice(&chunk[..n]);
+        if buf[0] == socks::VERSION {
+            client.rewind(&buf);
+            return Ok(Head::Socks);
+        }
         let prefix = buf.len().min(CONNECT.len());
         if buf[..prefix] != CONNECT[..prefix] {
             client.rewind(&buf);
@@ -278,5 +408,21 @@ async fn respond(client: &mut L4Stream, status: &str) -> bool {
 async fn splice(mut client: L4Stream, mut origin: tokio::net::TcpStream) {
     if let Err(e) = tokio::io::copy_bidirectional(&mut client, &mut origin).await {
         log::debug!("tunnel closed: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_uid_is_the_connecting_user() {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let own = unsafe { libc::geteuid() };
+        assert_eq!(peer_uid(a.as_raw_fd()), Some(own));
+        // Not a socket.
+        let file = std::fs::File::open("/dev/null").unwrap();
+        assert_eq!(peer_uid(file.as_raw_fd()), None);
     }
 }

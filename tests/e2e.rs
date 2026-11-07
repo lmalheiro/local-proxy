@@ -3,7 +3,9 @@
 
 mod support;
 
-use support::{Origin, Proxy, exchange, get, tls_over};
+use std::os::unix::fs::PermissionsExt;
+
+use support::{Listen, Origin, Proxy, exchange, get, post, tls_over};
 use tokio::io::AsyncWriteExt;
 
 /// What every response to the browser must say.
@@ -407,4 +409,281 @@ async fn objects_over_the_size_limit_are_not_stored() {
             .cache(),
         "hit"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_page_shows_the_eviction_manager() {
+    let origin = Origin::start().await;
+    // Room for one 64 KiB object, not two.
+    let proxy = Proxy::start(&origin, &["--cache-size", "100K"]).await;
+    let client = proxy.client();
+    assert_eq!(status_row(&client, "Stored objects").await, "0");
+    assert_eq!(status_row(&client, "Evicted size").await, "0 B");
+
+    get(&client, &origin.https_url("/big?first"), &[]).await;
+    wait_for_status_row(&client, "Stored objects", "1").await;
+    let stored = status_row(&client, "Stored size").await;
+    assert!(stored.contains(" KiB (6"), "{stored}");
+    assert_eq!(
+        status_row(&client, "Evicted objects").await,
+        "0 (since the proxy started)"
+    );
+
+    // The second object pushes the first one out.
+    get(&client, &origin.https_url("/big?second"), &[]).await;
+    wait_for_status_row(&client, "Evicted objects", "1 (since the proxy started)").await;
+    assert_eq!(status_row(&client, "Stored objects").await, "1");
+    let evicted = status_row(&client, "Evicted size").await;
+    assert!(evicted.ends_with(" KiB"), "{evicted}");
+}
+
+/// The value of a row of the proxy's status page.
+/// Through the Unix socket, as Firefox uses it: SOCKS5, then TLS or plain
+/// HTTP inside the tunnel. Both are cached like requests through the HTTP
+/// proxy, in the same cache entries.
+#[tokio::test(flavor = "multi_thread")]
+async fn socks_over_the_unix_socket() {
+    let origin = Origin::start().await;
+    let proxy = Proxy::start_listening(&origin, Listen::TcpAndSocket, &[]).await;
+
+    // Only this user may connect.
+    let mode = std::fs::metadata(proxy.socket())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let dir_mode = std::fs::metadata(proxy.socket().parent().unwrap())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(dir_mode & 0o777, 0o700);
+
+    // HTTPS: the tunnel's TLS is intercepted.
+    let https = format!(
+        "GET /max-age HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+        origin.https_port
+    );
+    for expected in ["miss", "hit"] {
+        let tunnel = proxy.tunnel("localhost", origin.https_port).await;
+        let mut tls = tls_over(tunnel, "localhost", &proxy.ca_pem()).await;
+        let reply = exchange(&mut tls, &https).await;
+        let lower = reply.to_ascii_lowercase();
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(
+            lower.contains(&format!("x-cache-status: {expected}")),
+            "{reply}"
+        );
+        assert!(lower.contains("cache-control: no-store"), "{reply}");
+        assert!(reply.ends_with("max-age"), "{reply}");
+    }
+
+    // Plain HTTP comes through the tunnel in origin-form, with keep-alive.
+    let http = format!(
+        "GET /max-age HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+        origin.http_port
+    );
+    let mut tunnel = proxy.tunnel("localhost", origin.http_port).await;
+    for expected in ["miss", "hit"] {
+        let reply = exchange(&mut tunnel, &http).await;
+        assert!(
+            reply
+                .to_ascii_lowercase()
+                .contains(&format!("x-cache-status: {expected}")),
+            "{reply}"
+        );
+        assert!(reply.ends_with("max-age"), "{reply}");
+    }
+    // The same entry as through the HTTP proxy.
+    let through_http_proxy = get(&proxy.client(), &origin.http_url("/max-age"), &[]).await;
+    assert_eq!(through_http_proxy.cache(), "hit");
+    // Once over HTTPS, once over HTTP.
+    assert_eq!(origin.hits("/max-age"), 2);
+
+    // The requests must name the tunnel's host.
+    let reply = exchange(
+        &mut tunnel,
+        "GET /max-age HTTP/1.1\r\nHost: elsewhere.example\r\n\r\n",
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 421"), "{reply}");
+}
+
+/// With only the socket, as the user service runs: no TCP listener, the
+/// status page through the socket, and no PAC file.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_socket_alone() {
+    let origin = Origin::start().await;
+    let proxy = Proxy::start_listening(&origin, Listen::SocketOnly, &[]).await;
+    let socket = proxy.socket().display().to_string();
+    assert!(
+        proxy
+            .log()
+            .contains(&format!("listening on {socket} (SOCKS5),")),
+        "{}",
+        proxy.log()
+    );
+
+    let mut tunnel = proxy.tunnel("local-proxy", 80).await;
+    let page = exchange(&mut tunnel, "GET / HTTP/1.1\r\nHost: local-proxy\r\n\r\n").await;
+    assert!(page.contains("<h1>local-proxy</h1>"), "{page}");
+    assert!(
+        page.contains(&format!(
+            "<code>{socket}</code> (SOCKS5 proxy on a Unix socket)"
+        )),
+        "{page}"
+    );
+    assert!(!page.contains("(HTTP proxy)"), "{page}");
+    let mut tunnel = proxy.tunnel("local-proxy", 80).await;
+    let pac = exchange(
+        &mut tunnel,
+        "GET /proxy.pac HTTP/1.1\r\nHost: local-proxy\r\n\r\n",
+    )
+    .await;
+    assert!(pac.starts_with("HTTP/1.1 404"), "{pac}");
+
+    let tunnel = proxy.tunnel("localhost", origin.https_port).await;
+    let mut tls = tls_over(tunnel, "localhost", &proxy.ca_pem()).await;
+    let reply = exchange(
+        &mut tls,
+        &format!(
+            "GET /echo HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+            origin.https_port
+        ),
+    )
+    .await;
+    assert!(
+        reply.ends_with(&format!("GET /echo host=localhost:{}", origin.https_port)),
+        "{reply}"
+    );
+}
+
+/// pingora removes whatever is at the socket's path before it binds: the
+/// proxy refuses a path that holds anything but a socket.
+#[test]
+fn a_file_is_never_taken_for_the_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("notes.txt");
+    std::fs::write(&file, "keep me").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_local-proxy"))
+        .arg("--socket")
+        .arg(&file)
+        .arg("--cache-dir")
+        .arg(dir.path().join("cache"))
+        .arg("--ca-dir")
+        .arg(dir.path().join("ca"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("exists and is not a socket"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep me");
+}
+
+/// A browser's request for a page.
+const NAVIGATION: [(&str, &str); 2] = [
+    ("accept", "text/html,application/xhtml+xml,*/*;q=0.8"),
+    ("accept-encoding", "gzip, deflate, br, zstd"),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_ads_removes_youtube_ads() {
+    let origin = Origin::start().await;
+    let proxy = Proxy::start(
+        &origin,
+        &["--no-ads", "--resolve", "www.youtube.com=127.0.0.1"],
+    )
+    .await;
+    let client = proxy.client();
+    let youtube = format!("https://www.youtube.com:{}", origin.https_port);
+
+    // The watch page: the ads in its scripts are gone, the rest is as it was.
+    let page = get(&client, &format!("{youtube}/watch?v=x"), &NAVIGATION).await;
+    assert_eq!(page.status, 200);
+    assert_eq!(page.body, support::WATCH_HTML_CLEANED);
+    // The proxy reads the page, so it asked for it uncompressed; and a
+    // cleaned page is not stored.
+    assert_eq!(page.header("x-accept-encoding"), "");
+    assert_eq!(page.cache(), "bypass");
+    assert_not_cacheable_by_browser(&page);
+
+    // The player's API, as the web app calls it when moving to a video.
+    let player = post(
+        &client,
+        &format!("{youtube}/youtubei/v1/player?prettyPrint=false"),
+        &[
+            ("content-type", "application/json"),
+            ("accept-encoding", "gzip"),
+        ],
+        r#"{"videoId":"y"}"#,
+    )
+    .await;
+    assert_eq!(player.body, support::PLAYER_JSON_CLEANED);
+    assert_eq!(player.header("x-accept-encoding"), "");
+
+    // Other sites are left alone, even at the same paths.
+    let elsewhere = get(&client, &origin.https_url("/watch?v=x"), &NAVIGATION).await;
+    assert_eq!(elsewhere.body, support::WATCH_HTML);
+    assert_eq!(
+        elsewhere.header("x-accept-encoding"),
+        "gzip, deflate, br, zstd"
+    );
+
+    wait_for_status_row(&client, "YouTube ads", "removed, from 2 responses so far").await;
+    let cleaned: Vec<String> = proxy
+        .log()
+        .lines()
+        .filter(|line| line.ends_with(" ads-removed"))
+        .filter_map(|line| line.split_once(" access] "))
+        .map(|(_, entry)| entry.split(' ').nth(1).unwrap_or("").to_string())
+        .collect();
+    assert_eq!(
+        cleaned,
+        [
+            format!("{youtube}/watch?v=x"),
+            format!("{youtube}/youtubei/v1/player?prettyPrint=false")
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn youtube_ads_are_kept_without_no_ads() {
+    let origin = Origin::start().await;
+    let proxy = Proxy::start(&origin, &["--resolve", "www.youtube.com=127.0.0.1"]).await;
+    let client = proxy.client();
+    let youtube = format!("https://www.youtube.com:{}", origin.https_port);
+
+    let page = get(&client, &format!("{youtube}/watch?v=x"), &NAVIGATION).await;
+    assert_eq!(page.body, support::WATCH_HTML);
+    assert_eq!(page.header("x-accept-encoding"), "gzip, deflate, br, zstd");
+    assert_eq!(
+        status_row(&client, "YouTube ads").await,
+        "shown (--no-ads removes them)"
+    );
+}
+
+async fn status_row(client: &reqwest::Client, label: &str) -> String {
+    let page = get(client, "http://local-proxy/", &[]).await.body;
+    let row = format!("<tr><td>{label}<td>");
+    let start = page
+        .find(&row)
+        .unwrap_or_else(|| panic!("no `{label}` row in {page}"))
+        + row.len();
+    page[start..].split('<').next().unwrap().to_string()
+}
+
+/// Wait until a row of the status page shows `expected`: the eviction
+/// manager is told about an object once its response has been stored.
+async fn wait_for_status_row(client: &reqwest::Client, label: &str, expected: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let value = status_row(client, label).await;
+        if value == expected {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "`{label}` is `{value}`, not `{expected}`"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }

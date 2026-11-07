@@ -27,8 +27,8 @@ use openssl::ssl::{Ssl, SslAcceptor, SslConnector, SslMethod};
 use openssl::x509::extension::{BasicConstraints, KeyUsage, SubjectAlternativeName};
 use openssl::x509::{X509, X509Builder, X509NameBuilder};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
 
 // ---------------------------------------------------------------------------
 // Origin
@@ -48,7 +48,8 @@ impl Origin {
     pub async fn start() -> Origin {
         let dir = tempfile::tempdir().unwrap();
         let (ca, ca_key) = make_ca("test origin CA");
-        let (cert, key) = make_leaf(&ca, &ca_key, "localhost");
+        // It also stands in for YouTube, for `--no-ads`.
+        let (cert, key) = make_leaf(&ca, &ca_key, &["localhost", "www.youtube.com"]);
         let ca_pem = ca.to_pem().unwrap();
         let ca_file = dir.path().join("origin-ca.pem");
         std::fs::write(&ca_file, &ca_pem).unwrap();
@@ -214,6 +215,20 @@ fn respond(req: Request<Bytes>, hits: &Mutex<HashMap<String, usize>>) -> Respons
                 .header("cache-control", LONG_LIVED);
             Bytes::from_static(b"document.addEventListener('DOMContentLoaded', () => { document.title = 'script ran'; });")
         }
+        // YouTube stand-ins, for `--no-ads`. They say which Accept-Encoding
+        // they were asked with.
+        "/watch" => {
+            resp = resp
+                .header("content-type", "text/html; charset=utf-8")
+                .header("x-accept-encoding", header("accept-encoding"));
+            Bytes::from_static(WATCH_HTML.as_bytes())
+        }
+        "/youtubei/v1/player" => {
+            resp = resp
+                .header("content-type", "application/json; charset=UTF-8")
+                .header("x-accept-encoding", header("accept-encoding"));
+            Bytes::from_static(PLAYER_JSON.as_bytes())
+        }
         "/logo.png" => {
             resp = resp
                 .header("content-type", "image/png")
@@ -247,6 +262,38 @@ const PAGE_HTML: &[u8] = b"<!doctype html><html><head><meta charset=utf-8><title
 <link rel=stylesheet href=/style.css><script src=/app.js></script></head>\
 <body><img src=/logo.png alt=''><p>local-proxy test page</p></body></html>";
 
+/// A YouTube watch page: the player's response, with a pre-roll ad, and the
+/// page's data, with an ad among the related videos. Escaped as YouTube
+/// escapes it.
+pub const WATCH_HTML: &str = concat!(
+    "<!doctype html><html><head><title>watch</title></head><body>",
+    r#"<script nonce="n">var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"#,
+    r#""videoDetails":{"videoId":"x","title":"\u003c/script\u003e \u0026 more"},"#,
+    r#""adPlacements":[{"adPlacementRenderer":{"renderer":{"adBreakServiceRenderer":{}}}}],"#,
+    r#""playerAds":[{"playerLegacyDesktopWatchAdsRenderer":{}}],"adSlots":[{"adSlotRenderer":{}}],"#,
+    r#""streamingData":{"expiresInSeconds":"21540"}};var meta = document.createElement('meta');</script>"#,
+    r#"<script nonce="n">var ytInitialData = {"secondaryResults":{"results":["#,
+    r#"{"lockupViewModel":{"contentId":"a"}},{"adSlotRenderer":{"slotId":"1"}},{"lockupViewModel":{"contentId":"b"}}]}};</script>"#,
+    "</body></html>",
+);
+
+/// [`WATCH_HTML`] without its ads.
+pub const WATCH_HTML_CLEANED: &str = concat!(
+    "<!doctype html><html><head><title>watch</title></head><body>",
+    r#"<script nonce="n">var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"#,
+    r#""videoDetails":{"videoId":"x","title":"\u003c/script\u003e \u0026 more"},"#,
+    r#""streamingData":{"expiresInSeconds":"21540"}};var meta = document.createElement('meta');</script>"#,
+    r#"<script nonce="n">var ytInitialData = {"secondaryResults":{"results":["#,
+    r#"{"lockupViewModel":{"contentId":"a"}},{"lockupViewModel":{"contentId":"b"}}]}};</script>"#,
+    "</body></html>",
+);
+
+/// A response of the player API (`/youtubei/v1/player`), with ads.
+pub const PLAYER_JSON: &str = r#"{"videoDetails":{"videoId":"y"},"adPlacements":[{"adPlacementRenderer":{}}],"playerAds":[{}],"streamingData":{}}"#;
+
+/// [`PLAYER_JSON`] without its ads.
+pub const PLAYER_JSON_CLEANED: &str = r#"{"videoDetails":{"videoId":"y"},"streamingData":{}}"#;
+
 /// A 1x1 transparent PNG.
 const PNG_1X1: &[u8] = &[
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
@@ -259,30 +306,74 @@ const PNG_1X1: &[u8] = &[
 // ---------------------------------------------------------------------------
 // Proxy
 
+/// Where the proxy listens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Listen {
+    /// A TCP port only (the HTTP proxy).
+    Tcp,
+    /// A TCP port and a Unix socket (SOCKS5).
+    TcpAndSocket,
+    /// A Unix socket only, as the user service runs.
+    SocketOnly,
+}
+
 /// The proxy binary, running with its own cache and CA directories.
 pub struct Proxy {
     child: Option<Child>,
+    /// The TCP port; unused with [`Listen::SocketOnly`].
     pub port: u16,
     pub dir: PathBuf,
     args: Vec<String>,
-    origin_ca: PathBuf,
+    /// Trusted for origin certificates instead of the system store.
+    origin_ca: Option<PathBuf>,
+    listen: Listen,
     _tmp: Option<TempDir>,
 }
 
 impl Proxy {
     /// Start a proxy that trusts `origin`'s CA for origin certificates.
     pub async fn start(origin: &Origin, args: &[&str]) -> Proxy {
+        Self::start_trusting(Some(origin.ca_file.clone()), args, Listen::Tcp).await
+    }
+
+    /// Like [`Proxy::start`], listening as `listen` says.
+    pub async fn start_listening(origin: &Origin, listen: Listen, args: &[&str]) -> Proxy {
+        Self::start_trusting(Some(origin.ca_file.clone()), args, listen).await
+    }
+
+    /// Start a proxy for real sites: it checks origin certificates against
+    /// the system store, as it does in use.
+    pub async fn start_for_internet(listen: Listen, args: &[&str]) -> Proxy {
+        Self::start_trusting(None, args, listen).await
+    }
+
+    async fn start_trusting(origin_ca: Option<PathBuf>, args: &[&str], listen: Listen) -> Proxy {
         let tmp = tempfile::tempdir().unwrap();
         let mut proxy = Proxy {
             child: None,
             port: 0,
             dir: tmp.path().to_path_buf(),
             args: args.iter().map(|s| s.to_string()).collect(),
-            origin_ca: origin.ca_file.clone(),
+            origin_ca,
+            listen,
             _tmp: Some(tmp),
         };
         proxy.spawn().await;
         proxy
+    }
+
+    /// The Unix socket, with [`Listen::TcpAndSocket`] or
+    /// [`Listen::SocketOnly`].
+    pub fn socket(&self) -> PathBuf {
+        self.dir.join("run").join("proxy.sock")
+    }
+
+    /// A SOCKS5 tunnel to `host:port` through the proxy's Unix socket.
+    pub async fn tunnel(&self, host: &str, port: u16) -> UnixStream {
+        let mut stream = UnixStream::connect(self.socket()).await.unwrap();
+        let reply = socks_connect(&mut stream, host, port).await.unwrap();
+        assert_eq!(reply, 0, "SOCKS reply to CONNECT {host}:{port}");
+        stream
     }
 
     /// Kill the proxy (as a crash would) and start it again on the same
@@ -320,15 +411,22 @@ impl Proxy {
         )
         .unwrap();
         let log = std::fs::File::create(self.dir.join("proxy.log")).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_local-proxy"))
-            .arg("--listen")
-            .arg(format!("127.0.0.1:{port}"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_local-proxy"));
+        if self.listen != Listen::SocketOnly {
+            command.arg("--listen").arg(format!("127.0.0.1:{port}"));
+        }
+        if self.listen != Listen::Tcp {
+            command.arg("--socket").arg(self.socket());
+        }
+        command
             .arg("--cache-dir")
             .arg(self.dir.join("cache"))
             .arg("--ca-dir")
-            .arg(self.dir.join("ca"))
-            .arg("--upstream-ca-file")
-            .arg(&self.origin_ca)
+            .arg(self.dir.join("ca"));
+        if let Some(ca) = &self.origin_ca {
+            command.arg("--upstream-ca-file").arg(ca);
+        }
+        let child = command
             .arg("-c")
             .arg(&conf)
             .args(&self.args)
@@ -352,6 +450,13 @@ impl Proxy {
                 "proxy did not start; log:\n{}",
                 self.log()
             );
+            if self.listen == Listen::SocketOnly {
+                if self.socket_ready().await {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
             if let Ok(mut tcp) = TcpStream::connect(("127.0.0.1", port)).await {
                 let probe = "GET http://local-proxy/ HTTP/1.1\r\nHost: local-proxy\r\nConnection: close\r\n\r\n";
                 let mut reply = Vec::new();
@@ -364,6 +469,28 @@ impl Proxy {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Whether the status page answers through the socket.
+    async fn socket_ready(&self) -> bool {
+        let Ok(mut stream) = UnixStream::connect(self.socket()).await else {
+            return false;
+        };
+        let exchanged = async {
+            if socks_connect(&mut stream, "local-proxy", 80).await? != 0 {
+                return Ok(Vec::new());
+            }
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: local-proxy\r\nConnection: close\r\n\r\n")
+                .await?;
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).await?;
+            Ok::<_, std::io::Error>(reply)
+        };
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), exchanged).await,
+            Ok(Ok(reply)) if String::from_utf8_lossy(&reply).contains("<h1>local-proxy</h1>")
+        )
     }
 
     fn kill(&mut self) {
@@ -486,6 +613,27 @@ pub async fn get(client: &reqwest::Client, url: &str, headers: &[(&str, &str)]) 
     }
 }
 
+pub async fn post(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Got {
+    let mut req = client.post(url).body(body.to_string());
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let resp = req
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {url}: {e:?}"));
+    Got {
+        status: resp.status().as_u16(),
+        headers: resp.headers().clone(),
+        body: resp.text().await.unwrap(),
+    }
+}
+
 /// Send raw bytes on a connection and read one response head and its
 /// `Content-Length` body.
 pub async fn exchange<S>(stream: &mut S, request: &str) -> String
@@ -525,12 +673,34 @@ where
     head + &String::from_utf8_lossy(&body)
 }
 
+/// Open a SOCKS5 tunnel to `host:port` over `stream`, without
+/// authentication; the reply code (0 is success).
+pub async fn socks_connect<S>(stream: &mut S, host: &str, port: u16) -> std::io::Result<u8>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    stream.write_all(&[5, 1, 0]).await?;
+    let mut choice = [0u8; 2];
+    stream.read_exact(&mut choice).await?;
+    if choice != [5, 0] {
+        return Err(std::io::Error::other(format!(
+            "SOCKS method choice {choice:?}"
+        )));
+    }
+    let mut request = vec![5, 1, 0, 3, u8::try_from(host.len()).unwrap()];
+    request.extend_from_slice(host.as_bytes());
+    request.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&request).await?;
+    let mut reply = [0u8; 10];
+    stream.read_exact(&mut reply).await?;
+    Ok(reply[1])
+}
+
 /// TLS to `host` over an established tunnel, trusting `ca_pem`.
-pub async fn tls_over(
-    tcp: TcpStream,
-    host: &str,
-    ca_pem: &[u8],
-) -> tokio_openssl::SslStream<TcpStream> {
+pub async fn tls_over<S>(tcp: S, host: &str, ca_pem: &[u8]) -> tokio_openssl::SslStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
     connector
         .cert_store_mut()
@@ -588,10 +758,10 @@ fn make_ca(cn: &str) -> (X509, PKey<Private>) {
     (b.build(), key)
 }
 
-fn make_leaf(ca: &X509, ca_key: &PKey<Private>, host: &str) -> (X509, PKey<Private>) {
+fn make_leaf(ca: &X509, ca_key: &PKey<Private>, hosts: &[&str]) -> (X509, PKey<Private>) {
     let key = key();
     let mut name = X509NameBuilder::new().unwrap();
-    name.append_entry_by_nid(Nid::COMMONNAME, host).unwrap();
+    name.append_entry_by_nid(Nid::COMMONNAME, hosts[0]).unwrap();
     let name = name.build();
     let mut b = X509Builder::new().unwrap();
     b.set_version(2).unwrap();
@@ -603,8 +773,11 @@ fn make_leaf(ca: &X509, ca_key: &PKey<Private>, host: &str) -> (X509, PKey<Priva
         .unwrap();
     b.set_not_after(&Asn1Time::days_from_now(30).unwrap())
         .unwrap();
-    let san = SubjectAlternativeName::new()
-        .dns(host)
+    let mut san = SubjectAlternativeName::new();
+    for host in hosts {
+        san.dns(host);
+    }
+    let san = san
         .ip("127.0.0.1")
         .build(&b.x509v3_context(Some(ca), None))
         .unwrap();

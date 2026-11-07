@@ -20,6 +20,12 @@ from the original plan in these places, each corrected in its section below:
 | §5.11 | Intercept port 443 only by default | Every TLS tunnel by default; `--intercept-ports` narrows it. Sites on other ports (8443…) would otherwise never be cached. |
 | §3 | — | Finding 12: tokio ≥ 1.54 crashes pingora 0.9.0 on every connection, so tokio is pinned below 1.54. |
 
+Added since, on request: the status page shows the eviction manager's
+figures (§5.9), and `--no-ads` removes YouTube's ads (§5.12, 2026-11-06).
+Running as a per-user service on Debian (§12): the systemd user unit, the
+README's install steps, and a Unix socket that Firefox uses as a SOCKS5
+proxy are done; the rest is planned.
+
 ---
 
 ## 1. What the spec requires
@@ -197,6 +203,8 @@ src/
   proxy.rs         LocalProxy: impl ProxyHttp
   cache_policy.rs  pure functions: storability, heuristic freshness,
                    reload detection, browser header rewrite
+  ads.rs           --no-ads: which YouTube responses to clean, the
+                   cleaning, and the downstream module that does it
   admin.rs         local pages: /, /ca.crt, /proxy.pac
 tests/
   e2e.rs
@@ -240,6 +248,10 @@ impl ServerApp for Frontend {
   HTTP. That works because `process_new` peeks again on every reuse.
 - Requests in origin-form with no tunnel (`GET / HTTP/1.1` sent straight to
   the proxy) go to admin pages (§5.9).
+- A connection whose first byte is `0x05` is a SOCKS5 client, which is
+  how Firefox uses the proxy's Unix socket (`--socket`). Its tunnel is
+  handled like a CONNECT's, except that plain HTTP can come through it
+  too (§12.3).
 
 ### 5.2 Local CA and certificate minting (`ca.rs`)
 
@@ -405,7 +417,9 @@ Known side effects:
 
 These answer origin-form requests to the proxy itself, and the magic host
 `http://local-proxy/`:
-- `/`: status page (cache directory, size, hit and miss counters).
+- `/`: status page (cache directory, size, hit and miss counters, the
+  eviction manager's stored and evicted objects and bytes, and with
+  `--no-ads` how many responses YouTube ads were removed from).
 - `/ca.crt`: download the CA for installation.
 - `/proxy.pac`: optional PAC file.
 - Optionally, `PURGE <url>` from loopback through `is_purge`.
@@ -437,6 +451,66 @@ A `CONNECT` is passed through without interception when:
 
 In that case: resolve the host, `TcpStream::connect`, then
 `tokio::io::copy_bidirectional`.
+
+### 5.12 YouTube ads (`--no-ads`, `ads.rs`)
+
+YouTube streams a video ad from `googlevideo.com`, the same servers as the
+video, so blocking hosts cannot remove it. The player learns which ads to
+play from its response. A watch page embeds it as `ytInitialPlayerResponse`,
+and when the viewer moves to another video the web app fetches it from
+`/youtubei/v1/get_watch` (or `/player`). With `--no-ads` the proxy removes,
+wherever they occur in that JSON:
+- `adPlacements`, `adSlots` and `playerAds`, which announce the video ads;
+- list items that are ad renderers (`adSlotRenderer`, `searchPyvRenderer`,
+  the `promoted…` ones, and so on), alone or as the `content` of a
+  `richItemRenderer` or `richSectionRenderer`, and members whose value is
+  one (the home page's masthead). These are the ads in feeds, search
+  results and related videos.
+
+Which responses are cleaned (`ads::kind_for`):
+- hosts `youtube.com`, `youtube-nocookie.com` and their subdomains;
+- pages, that is GET requests with `Accept: text/html`. In them, only the
+  JSON assigned to `ytInitialPlayerResponse` and `ytInitialData` is
+  rewritten; the rest of the page is copied byte for byte;
+- the API calls `/youtubei/v1/{player,get_watch,next,browse,search,reel}`;
+- only `200` responses of the expected type, uncompressed.
+
+How:
+- `request_filter` decides and tells the request's `ads::Cleaner`, a
+  downstream module. The request skips the cache. `upstream_request_filter`
+  removes `Accept-Encoding`, so the body comes uncompressed: pingora can
+  only decompress gzip and brotli, and only for clients that do not accept
+  them.
+- The module holds the body back (up to 16 MiB), cleans it once it is
+  complete, and sends it chunked, without `Content-Length`. It is a module,
+  not `response_body_filter`, because an HTTP/2 upstream can end a response
+  with a `Done` task and no last body chunk; only modules hear of that
+  (`response_done_filter`).
+- The JSON is written back with `serde_json`, keeping member order
+  (`preserve_order`) and escaping `< > & ' =` as YouTube does. The `<`
+  matters: a string holding `</script>` would otherwise end the script.
+- The access log marks cleaned responses `ads-removed`, and the status page
+  counts them.
+
+Checked on 2026-11-06 with a headless Firefox, logged out:
+- every watch page carried `adPlacements`;
+- without the flag, Bohemian Rhapsody played a 15-second pre-roll when
+  opened second; with it, no ad played and the player announced none;
+- videos opened from links came through `get_watch`, cleaned in the same
+  way.
+
+`youtube_plays_without_ads` in `tests/browser.rs` (ignored by default)
+repeats this check.
+
+Not covered:
+- Ads that YouTube stitches into the video stream itself (server-side
+  insertion; the player configuration has a `daiConfig`). The proxy cannot
+  cut those out.
+- Requests to Google's ad servers are not blocked. Once the ads are gone,
+  the requests an ad makes are gone too, but each page still sends its
+  conversion pings.
+- The feed renderer names come from ad blockers' lists. A logged-out
+  session showed no feed ads to check them against.
 
 ---
 
@@ -473,7 +547,7 @@ Each phase ends with a working build and tests.
 | 2 | `CONNECT` with blind passthrough. | Browsing HTTPS sites works through the proxy (not cached yet). |
 | 3 | TLS interception: CA create/load, leaf minting + LRU, `TlsAccept`, `TunnelTarget` through `SslDigest.extension`, Host check. | `curl --proxy … --cacert ca.crt https://…` is a `hit` the second time; Firefox with the CA imported browses normally. |
 | 4 | Browser polish: reload → `ForceExpired`, heuristic freshness, Set-Cookie rule, `--private-cache` (§5.5, §5.6), cache lock, max object size, bypass list and intercept ports, admin pages (`/ca.crt`), h2 to the browser (ALPN) and to origins. | DevTools shows no "(disk cache)" or "(memory cache)" entries; reload revalidates; pinned hosts pass through; private mode serves logged-in pages from cache only to the same credentials. |
-| 5 | Hardening: error pages, timeouts, logging, thread count, README (CA install for Firefox and Chromium, proxy setup), optional systemd user unit. | Full e2e suite green; a week of daily browsing without regressions. |
+| 5 | Hardening: error pages, timeouts, logging, thread count, README (CA install for Firefox and Chromium, proxy setup), systemd user unit (§12). | Full e2e suite green; a week of daily browsing without regressions. |
 
 ---
 
@@ -510,6 +584,14 @@ Each phase ends with a working build and tests.
     - bypass passthrough
     - absolute-form request reaches the origin in origin-form
     - Host/SNI mismatch gives 421
+    - SOCKS5 over a Unix socket: HTTPS and plain HTTP, the `Host` check,
+      the socket's modes, the socket on its own, and a regular file that
+      is never taken for the socket (§12.3)
+    - `--no-ads`: the origin also stands in for `www.youtube.com` (a hidden
+      `--resolve` option points the proxy at it). Its watch page and player
+      response come back without their ads, fetched without
+      `Accept-Encoding`; other hosts and the flag's absence leave them
+      unchanged
 - **Headless browser** (`tests/browser.rs`): Firefox is driven over
   WebDriver BiDi, with a fresh profile that trusts the proxy's CA (NSS
   `certutil`). A page with a stylesheet, a script and an image
@@ -532,6 +614,16 @@ Each phase ends with a working build and tests.
 
   The test page declares an empty icon, and only the first fetch of each
   file per visit is checked.
+
+  `firefox_through_the_unix_socket` runs the first test again, with
+  Firefox using the proxy's Unix socket as its SOCKS proxy (the README's
+  `user.js` settings), and loads `http://local-proxy/` through it.
+
+  `youtube_plays_without_ads` plays real YouTube videos through `--no-ads`,
+  opened directly and from links. It checks that each plays, that no ad
+  shows, and that the player announces none. It needs the internet, so it
+  is ignored unless run with `--ignored`. Without the flag, it fails on
+  the first video.
 - **Manual**: Firefox and Chromium pointed at the proxy, with the CA
   imported. Browse common sites and check the DevTools Network "Size"
   column.
@@ -563,6 +655,8 @@ Agreed on 2026-10-22.
 | D4 | Heuristic freshness | **On** (10 %, capped at 24 h). |
 | D5 | TLS backend | **openssl** (no objection raised). boringssl also works but is harder to build; rustls lacks the certificate callback. |
 | D6 | True transparent mode (iptables REDIRECT, no browser setup) | **Out of scope** (no objection raised). The design allows a second listener later (SO_ORIGINAL_DST + SNI → same `HttpProxy`). |
+| D7 | YouTube ads (`--no-ads`, asked for on 2026-11-06): block hosts, or edit responses | **Edit YouTube's JSON** (§5.12). Video ads stream from the same servers as the videos, so blocking hosts cannot remove them. |
+| D8 | Per-user service: TCP port or Unix socket (2026-11-06) | **Unix socket, as SOCKS5**, and no TCP port by default: only Firefox is used, it can only use a socket as a SOCKS proxy, and a socket is private to its user (§12.3). `--listen` adds TCP for Chromium. |
 
 ---
 
@@ -578,3 +672,222 @@ Agreed on 2026-10-22.
 - `no-store` turns off the back/forward cache, and service-worker caches
   are outside the proxy's control (§5.8).
 - The CA key is sensitive (§6).
+- `--no-ads` depends on how YouTube describes its ads today, and YouTube
+  changes it often. Ads inserted into the video stream itself cannot be
+  removed (§5.12).
+
+---
+
+## 12. Running as a per-user service on Debian
+
+Asked for on 2026-11-06. The goal: each user runs their own proxy as a
+systemd **user** service, not a system service, with their own cache, CA,
+options and port. It is installed from GitHub without root, except for
+the build tools.
+
+### 12.1 What already fits
+
+- **Per-user state.** The cache is in `$XDG_CACHE_HOME/local-proxy` and
+  the CA in `$XDG_DATA_HOME/local-proxy` (the `directories` crate). The
+  user manager gives the service the user's `HOME`, so these resolve per
+  user.
+- **Foreground and stderr.** The proxy runs in the foreground and logs to
+  stderr, which journald collects (`journalctl --user -u local-proxy`).
+- **Loopback.** By default it only accepts connections from the machine
+  itself.
+- **Crash-safe cache.** durable-cache recovers the cache after a hard stop
+  or a crash. Only responses that were in flight are lost.
+
+### 12.2 Findings
+
+Checked on this machine (Debian 13, systemd 257) on 2026-11-06.
+
+1. **SIGTERM hangs.** On SIGTERM, pingora's graceful terminate sleeps for
+   `grace_period_seconds`, 300 s by default, whether or not connections
+   are open. A later SIGINT does not cut that short. systemd sends SIGTERM
+   and gives up after 90 s, so stopping, logging out and shutting down
+   would each hang for 90 s. The unit therefore sets `KillSignal=SIGINT`
+   (fast shutdown). Measured: the stop took 16 ms.
+2. **Shared `/tmp` paths.** pingora's `pid_file` and `upgrade_sock`
+   default to `/tmp/pingora.pid` and `/tmp/pingora_upgrade.sock`, shared
+   by every user and every pingora program. Only `-d` and hot upgrades
+   (`-u`, SIGQUIT) use them, so the service does not, but two users'
+   upgrades would collide.
+3. **Rust version.** Debian 13 ships rustc 1.85, and the project needs
+   1.88 (let-chains). Debian packages `rustup` 1.27.
+4. **Native build dependencies.**
+   - A C compiler and `make` (`build-essential`), for OpenSSL and
+     zstd-sys.
+   - `perl`, for OpenSSL's `Configure`.
+   - `cmake`, for libz-ng-sys.
+
+   OpenSSL is vendored, so `libssl-dev` is not needed.
+5. **Sandboxing.** The user unit can use the seccomp-based options
+   (`NoNewPrivileges`, `MemoryDenyWriteExecute`, `SystemCallArchitectures`
+   and so on); the proxy runs under them. The mount-namespace options
+   (`ProtectSystem`, `PrivateTmp`) are left out, for two reasons:
+   - in a user manager they need user namespaces;
+   - they would have to list the cache and CA directories, which the
+     options can move.
+6. **Other local users.** Anyone on the machine can connect to
+   `127.0.0.1:PORT`. Another user can then do three things:
+   - browse through your proxy and your network connection;
+   - fill and use your cache, with what the origins send (they cannot
+     forge content: origin certificates are checked);
+   - read your status page.
+
+   With `--private-cache`, stored private responses stay keyed by cookies
+   and credentials they do not have. This does not matter on a
+   single-user desktop; on a shared machine, it does. The service now
+   listens on a Unix socket only that user can use (§12.3), so this only
+   applies when `--listen` adds a TCP port.
+7. **Options file.** `$LOCAL_PROXY_OPTIONS` in `ExecStart`, read from an
+   `EnvironmentFile`, is split at whitespace by systemd. That is enough
+   for every option except values with spaces.
+8. **Unix sockets: SOCKS only.** Firefox can reach a proxy on a Unix
+   socket, but only as a SOCKS proxy. Tested with Firefox 153 ESR and a
+   SOCKS5 server on a socket:
+   - Settings: `network.proxy.socks` set to
+     `file:///run/user/1000/…/proxy.sock`, with `socks_version` 5.
+   - Firefox sends a SOCKS5 CONNECT with the host name (as
+     `socks5_remote_dns` asks) and no authentication.
+   - Over the tunnel it sends plain HTTP in origin-form (`GET /path` with
+     `Host`), or a TLS handshake.
+
+   Pointing the HTTP or HTTPS proxy at the socket (as `file://…`, a bare
+   path or `unix:…`) makes Firefox connect nowhere. Chromium only takes
+   `host:port` proxies. Socket paths are limited to 108 bytes.
+
+### 12.3 Done
+
+- `contrib/systemd/local-proxy.service`:
+  - `ExecStart=%h/.local/bin/local-proxy $LOCAL_PROXY_OPTIONS`, with the
+    options from `~/.config/local-proxy/options.env`;
+  - `KillSignal=SIGINT` and `Restart=on-failure`;
+  - the seccomp-based sandboxing.
+- README, "Installing as a user service (Debian)":
+  - install the build tools and rustup;
+  - `git clone`, then `cargo install --locked --path . --root ~/.local`;
+  - copy the unit, then `systemctl --user enable --now local-proxy`;
+  - options, day-to-day commands, updating, uninstalling.
+- Tested on this machine under another unit name and port:
+  - `systemd-analyze --user verify` is clean;
+  - the proxy starts under the sandboxing;
+  - an HTTPS request through it works and is logged to the journal;
+  - after a SIGKILL, systemd restarts it;
+  - `systemctl --user stop` takes 16 ms.
+
+- **SOCKS5 on a Unix socket** (finding 8; asked for on 2026-11-06, for
+  Firefox only):
+  - **`--socket PATH`** adds a Unix socket listener (pingora's `add_uds`)
+    with mode 0600; its directory is created with mode 0700. pingora
+    removes whatever is at the path before it binds, so the proxy refuses
+    a path that holds anything but a socket. Paths are limited to 107
+    bytes.
+  - **`--listen` defaults to `127.0.0.1:3128` only without `--socket`.**
+    With a socket and no `--listen`, there is no TCP port; `--listen` adds
+    one back.
+  - **Peer check.** A TCP peer must be on loopback (unless
+    `--allow-remote`). Any other client must be the proxy's own user, by
+    `SO_PEERCRED`. pingora reports no address for a Unix socket client,
+    and on a TCP socket the kernel reports no user, so that check refuses
+    both.
+  - **Frontend.** A connection whose first byte is `0x05` is SOCKS5
+    (`socks.rs`): no authentication, `CONNECT` only, to a domain, IPv4 or
+    IPv6 address. The reply comes before the first bytes of the tunnel;
+    then:
+    - TLS to a host the policy intercepts is intercepted, as for CONNECT;
+    - a request line (`A`–`Z`) is plain HTTP and goes to the HTTP proxy.
+      The tunnel's target rides along as the stream's proxy digest
+      (`set_proxy_digest`, `ProxyDigest::user_data`), which pingora's
+      HTTP/1 server copies into each request's digest;
+    - anything else is passed through.
+  - **`route()`** finds the tunnel in the TLS digest (HTTPS) or the proxy
+    digest (HTTP). The request must name the tunnel's host. The proxy's
+    own pages answer in any tunnel, so `http://local-proxy/` works
+    through SOCKS.
+  - **Status page and PAC file.** The status page lists both addresses.
+    `/proxy.pac` is a 404 without a TCP port, since a PAC file cannot name
+    a socket.
+  - **The unit** passes `--socket %t/local-proxy/proxy.sock`, with
+    `RuntimeDirectory=local-proxy` (0700, removed at stop).
+  - **README.** Firefox's settings page cannot name a socket, so the
+    settings go in `user.js`. They also clear the HTTP and HTTPS proxies,
+    which would otherwise take precedence.
+  - **Tested:**
+    - unit tests for the handshake and `SO_PEERCRED`;
+    - end-to-end, over a socket: HTTPS and plain HTTP (with keep-alive,
+      sharing cache entries with the HTTP proxy), the `Host` check, the
+      modes 0600 and 0700, the socket alone, and a regular file that is
+      never taken for the socket;
+    - Firefox through the socket, with the README's `user.js` settings;
+    - the YouTube test, through the socket;
+    - the unit on this machine: start, status page, HTTPS and plain HTTP
+      with `curl -x socks5h://localhost/run/user/1000/…/proxy.sock`, and
+      the runtime directory removed at stop.
+
+### 12.4 Planned
+
+**S1: fit the service better.** Small code changes.
+- **Runtime paths.** Without `-c`, put `pid_file` and `upgrade_sock` in
+  `$XDG_RUNTIME_DIR/local-proxy/` (mode 0700), falling back to the cache
+  directory.
+- **Quick SIGTERM.** In the default `ServerConf`, set
+  `grace_period_seconds` and `graceful_shutdown_timeout_seconds` to about
+  5 s. `kill`, and service managers that only send SIGTERM, then work too,
+  and the unit's `KillSignal=SIGINT` becomes a precaution. A hot upgrade's
+  old process then also lets go after 5 s, which suits a local proxy.
+- **Journald log lines.** When `JOURNAL_STREAM` is set, leave out
+  env_logger's timestamp (journald adds its own) and prefix each line with
+  its syslog priority (`<3>` for errors, …). `journalctl -p warning` then
+  works, and errors are highlighted.
+- **Same-user check for the TCP port.** The socket already serves only
+  its user (§12.3), so this only matters when `--listen` adds a TCP port
+  (Chromium). Serve a loopback connection only if its socket belongs to
+  the proxy's own user. Find the UID by looking up the peer's
+  address and port in `/proc/net/tcp` and `/proc/net/tcp6` (the `uid`
+  column, as identd does). Others get a `403` page that says why, and
+  `--allow-other-users` turns the check off. Unit-test the parsing of
+  `/proc`; the end-to-end tests cover the same-user path.
+
+**S2: one-command install.**
+- **`local-proxy service install [OPTIONS…]`.**
+  - Writes the unit, embedded with `include_str!`, to
+    `~/.config/systemd/user/`, with `ExecStart` set to the running
+    binary's path.
+  - Writes `options.env`.
+  - Runs `systemctl --user daemon-reload` and `enable --now`.
+  - `service uninstall` undoes it.
+
+  Installing then needs no clone:
+  `cargo install --locked --git https://github.com/lmalheiro/local-proxy --root ~/.local`,
+  then `~/.local/bin/local-proxy service install --no-ads`.
+- **`local-proxy ca install`.** Imports the CA with `certutil` into
+  `~/.pki/nssdb` (Chromium) and into every Firefox profile listed in
+  `profiles.ini`; Firefox must be restarted. `ca uninstall` removes it.
+- **Desktop proxy.** `service install --desktop-proxy` would set GNOME's
+  proxy with `gsettings` (`org.gnome.system.proxy`). Chromium follows it,
+  and so does Firefox with its default "Use system proxy settings". No
+  per-browser setup is then needed.
+- **Optional PAC file on disk.** `~/.config/local-proxy/proxy.pac`, used
+  through a `file://` URL, would say `PROXY 127.0.0.1:PORT; DIRECT`.
+  Browsers then keep working while the service is stopped, uncached and
+  with ads. The fallback is silent, so this is opt-in.
+
+**S3: distribution without Rust**, once the project is on GitHub.
+- **GitHub Actions.** Run the tests on every push. On tags, build release
+  binaries for x86_64 and aarch64 Linux (for the glibc of Debian 12 and
+  later) and attach them with the unit file. Installing becomes a
+  download and `service install`.
+- **Optional `.deb`** (cargo-deb), with `/usr/bin/local-proxy` and
+  `/usr/lib/systemd/user/local-proxy.service`. The package is installed
+  system-wide, but it is still a per-user service: each user runs
+  `systemctl --user enable --now local-proxy`, or an admin enables it for
+  everyone with `systemctl --global enable local-proxy`.
+
+**Not planned:**
+- **Socket activation.** pingora takes listening sockets only through its
+  own upgrade protocol, not from systemd (`LISTEN_FDS`), and starting at
+  login is enough.
+- **One system service for all users.** Users would share one CA and one
+  cache, which the per-user design avoids.

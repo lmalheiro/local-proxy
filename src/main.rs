@@ -3,16 +3,19 @@
 //! browsers not to cache anything themselves. See PLAN.md.
 
 mod admin;
+mod ads;
 mod ca;
 mod cache_policy;
 mod config;
 mod frontend;
 mod mitm;
 mod proxy;
+mod socks;
 mod target;
 
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,12 +74,18 @@ fn ca_command(action: CaAction, dir: &std::path::Path) -> anyhow::Result<()> {
 }
 
 fn run(args: RunArgs) -> anyhow::Result<()> {
-    if !args.allow_remote && !args.listen.ip().is_loopback() {
+    let listen = args.tcp_listen();
+    if let Some(listen) = listen
+        && !args.allow_remote
+        && !listen.ip().is_loopback()
+    {
         bail!(
-            "refusing to listen on {}: it is reachable from other machines. \
-             Pass --allow-remote if that is intended.",
-            args.listen
+            "refusing to listen on {listen}: it is reachable from other machines. \
+             Pass --allow-remote if that is intended."
         );
+    }
+    if let Some(socket) = &args.socket {
+        prepare_socket_path(socket)?;
     }
     let mode = if args.private_cache {
         log::warn!(
@@ -138,15 +147,20 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         lock,
         max_object_size: args.max_object_size,
         mode,
-        listen: args.listen,
+        listen,
         upstream_ca,
+        no_ads: args.no_ads,
+        resolve: args.resolve,
         admin: admin::Info {
             ca_pem: ca.cert_pem().to_vec().into(),
             cache_dir: args.cache_dir.clone(),
             cache_size: args.cache_size,
+            eviction,
             mode,
             intercept: mitm.is_some(),
-            listen: args.listen,
+            no_ads: args.no_ads,
+            listen,
+            socket: args.socket.clone(),
         },
     };
     let http = Arc::new(pingora::proxy::http_proxy(
@@ -158,17 +172,65 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         ports: args.intercept_ports,
         bypass: args.bypass,
     };
-    let frontend = Frontend::new(http, mitm, policy, args.allow_remote, args.listen);
+    if args.no_ads && !policy.should_intercept("www.youtube.com", 443) {
+        log::warn!(
+            "--no-ads has no effect: YouTube's HTTPS is not intercepted \
+             (--no-intercept, --bypass or --intercept-ports)"
+        );
+    }
+    let frontend = Frontend::new(http, mitm, policy, args.allow_remote, listen);
     let mut service = Service::new("local-proxy".to_string(), frontend);
-    service.add_tcp(&args.listen.to_string());
+    if let Some(listen) = listen {
+        service.add_tcp(&listen.to_string());
+    }
+    if let Some(socket) = &args.socket {
+        let path = socket
+            .to_str()
+            .context("the --socket path is not valid UTF-8")?;
+        // Only this user may connect; the frontend checks the peer's uid too.
+        service.add_uds(path, Some(fs::Permissions::from_mode(0o600)));
+    }
     server.add_service(service);
 
+    let mut listeners = Vec::new();
+    if let Some(listen) = listen {
+        listeners.push(listen.to_string());
+    }
+    if let Some(socket) = &args.socket {
+        listeners.push(format!("{} (SOCKS5)", socket.display()));
+    }
     log::info!(
         "local-proxy listening on {}, caching in {}",
-        args.listen,
+        listeners.join(" and "),
         args.cache_dir.display()
     );
     server.run_forever()
+}
+
+/// Make the socket's directory (private to this user) and check the path:
+/// pingora removes whatever is there before it binds.
+fn prepare_socket_path(socket: &Path) -> anyhow::Result<()> {
+    // `sun_path` holds 108 bytes, with the terminating NUL.
+    if socket.as_os_str().len() > 107 {
+        bail!(
+            "the --socket path is too long for a Unix socket (107 bytes at most): {}",
+            socket.display()
+        );
+    }
+    if let Some(dir) = socket.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    match fs::symlink_metadata(socket) {
+        Ok(meta) if !meta.file_type().is_socket() => bail!(
+            "refusing to use {} as the socket: it exists and is not a socket",
+            socket.display()
+        ),
+        _ => Ok(()),
+    }
 }
 
 fn load_ca_file(path: &std::path::Path) -> anyhow::Result<Arc<CaType>> {

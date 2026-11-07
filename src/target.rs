@@ -85,8 +85,9 @@ impl fmt::Display for Target {
     }
 }
 
-/// What the TLS layer of an intercepted tunnel hands to the HTTP layer,
-/// through `SslDigest::extension`.
+/// Where a tunnel goes, handed to the HTTP layer with the tunnel's stream:
+/// through `SslDigest::extension` for intercepted TLS, through
+/// `ProxyDigest::user_data` for plain HTTP through SOCKS.
 #[derive(Debug)]
 pub struct TunnelInfo {
     /// The `host:port` the browser asked to `CONNECT` to.
