@@ -37,6 +37,9 @@ libc = "0.2"
 # `--no-ads` rewrites YouTube's JSON; `preserve_order` keeps its members in
 # their order, as the page's scripts may rely on it.
 serde_json = { version = "1", features = ["preserve_order"] }
+# The status page's scan of the cache checks each record's checksums, as
+# durable-cache does (CRC-32C).
+crc32c = "0.6"
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

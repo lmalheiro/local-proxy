@@ -233,7 +233,13 @@ Good to know:
      <http://local-proxy/proxy.pac>.
 3. **Check it:** <http://local-proxy/> shows the proxy's status: hit
    counts, what the cache holds against its size limit, and what it has
-   evicted. In DevTools → Network, responses carry `x-cache-status`, and none
+   evicted. Histograms from a scan of the cache directory follow:
+   - the objects' sizes as files, which is what the size limit counts;
+   - their sizes on disk, in whole blocks;
+   - how revalidations changed the headroom each object keeps for its
+     headers.
+
+   In DevTools → Network, responses carry `x-cache-status`, and none
    come "(disk cache)" or "(memory cache)" anymore.
 
 `local-proxy ca path` prints where the certificate is, and `local-proxy ca
@@ -329,3 +335,4 @@ and a local origin, over both HTTP and HTTPS. They check the following:
 - `--no-ads` on a local stand-in for YouTube
 - SOCKS5 over the Unix socket: HTTPS and plain HTTP, the socket's
   permissions, and the socket on its own
+- the status page: the eviction manager's figures, and the histograms

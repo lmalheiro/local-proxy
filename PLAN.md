@@ -20,8 +20,12 @@ from the original plan in these places, each corrected in its section below:
 | §5.11 | Intercept port 443 only by default | Every TLS tunnel by default; `--intercept-ports` narrows it. Sites on other ports (8443…) would otherwise never be cached. |
 | §3 | — | Finding 12: tokio ≥ 1.54 crashes pingora 0.9.0 on every connection, so tokio is pinned below 1.54. |
 
-Added since, on request: the status page shows the eviction manager's
-figures (§5.9), and `--no-ads` removes YouTube's ads (§5.12, 2026-11-06).
+Added since, on request:
+- the status page shows the eviction manager's figures (§5.9);
+- `--no-ads` removes YouTube's ads (§5.12, 2026-11-06);
+- the status page shows histograms of the cache's contents (§5.9,
+  2026-11-07).
+
 Running as a per-user service on Debian (§12): the systemd user unit, the
 README's install steps, and a Unix socket that Firefox uses as a SOCKS5
 proxy are done; the rest is planned.
@@ -206,6 +210,8 @@ src/
   ads.rs           --no-ads: which YouTube responses to clean, the
                    cleaning, and the downstream module that does it
   admin.rs         local pages: /, /ca.crt, /proxy.pac
+  cache_stats.rs   the status page's scan of the cache directory: object
+                   sizes, and the headroom revalidations used
 tests/
   e2e.rs
 ```
@@ -419,7 +425,24 @@ These answer origin-form requests to the proxy itself, and the magic host
 `http://local-proxy/`:
 - `/`: status page (cache directory, size, hit and miss counters, the
   eviction manager's stored and evicted objects and bytes, and with
-  `--no-ads` how many responses YouTube ads were removed from).
+  `--no-ads` how many responses YouTube ads were removed from), and three
+  histograms (D9):
+  - **apparent size:** each object's file length, which is what the
+    eviction manager counts against the cache size;
+  - **real size:** the disk space each file takes, in whole blocks;
+  - **revalidation headroom:** durable-cache keeps 512 B of headroom
+    after each record's metadata, so a `304` can rewrite the headers in
+    place. A revalidation whose headers outgrow it withdraws the record,
+    which is then fetched again. The histogram shows how revalidations
+    changed the headroom, for objects whose `updated` time is later than
+    their `created` time, plus the withdrawn records still on disk.
+
+  `cache_stats.rs` scans the cache directory to get them. It reads each
+  record's 44-byte header and its key and metadata, and checks both
+  CRC-32Cs as durable-cache does. pingora compresses the stored headers,
+  so the headroom moves less than the headers' text does. The scan runs
+  on tokio's blocking pool, one at a time, and is reused for 3 s. The page
+  waits up to 3 s for a new scan, then shows the previous one.
 - `/ca.crt`: download the CA for installation.
 - `/proxy.pac`: optional PAC file.
 - Optionally, `PURGE <url>` from loopback through `is_purge`.
@@ -657,6 +680,7 @@ Agreed on 2026-10-22.
 | D6 | True transparent mode (iptables REDIRECT, no browser setup) | **Out of scope** (no objection raised). The design allows a second listener later (SO_ORIGINAL_DST + SNI → same `HttpProxy`). |
 | D7 | YouTube ads (`--no-ads`, asked for on 2026-11-06): block hosts, or edit responses | **Edit YouTube's JSON** (§5.12). Video ads stream from the same servers as the videos, so blocking hosts cannot remove them. |
 | D8 | Per-user service: TCP port or Unix socket (2026-11-06) | **Unix socket, as SOCKS5**, and no TCP port by default: only Firefox is used, it can only use a socket as a SOCKS proxy, and a socket is private to its user (§12.3). `--listen` adds TCP for Chromium. |
+| D9 | Histograms of the cache (2026-11-07): an API in durable-cache, or read its records | **Read the records**, in `cache_stats.rs`. durable-cache 0.1 has no API for this. Its record format is fixed by its specification, and the unit tests write their records through durable-cache itself, so a format change fails them. A statistics API in durable-cache would remove this coupling. |
 
 ---
 
@@ -675,6 +699,9 @@ Agreed on 2026-10-22.
 - `--no-ads` depends on how YouTube describes its ads today, and YouTube
   changes it often. Ads inserted into the video stream itself cannot be
   removed (§5.12).
+- The status page's histograms read durable-cache's record format
+  directly (D9). A new format revision makes every record "unreadable"
+  there until `cache_stats.rs` follows it.
 
 ---
 

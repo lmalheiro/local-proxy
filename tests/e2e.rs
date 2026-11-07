@@ -437,7 +437,44 @@ async fn status_page_shows_the_eviction_manager() {
     assert!(evicted.ends_with(" KiB"), "{evicted}");
 }
 
-/// The value of a row of the proxy's status page.
+/// The status page's histograms, drawn from a scan of the cache directory:
+/// the objects' sizes, and how revalidations changed their headroom.
+#[tokio::test(flavor = "multi_thread")]
+async fn status_page_shows_sizes_and_headroom() {
+    let origin = Origin::start().await;
+    let proxy = Proxy::start(&origin, &[]).await;
+    let client = proxy.client();
+    get(&client, &origin.https_url("/big"), &[]).await;
+    let url = origin.https_url("/no-cache");
+    get(&client, &url, &[]).await;
+    // The 304 rewrites the stored headers in place.
+    assert_eq!(get(&client, &url, &[]).await.cache(), "revalidated");
+
+    // A scan is reused for a few seconds, and the objects are stored once
+    // their responses have been sent.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let page = loop {
+        let page = get(&client, "http://local-proxy/", &[]).await.body;
+        let objects = |id| histogram(&page, id).iter().map(|(_, n)| n).sum::<u64>();
+        if objects("apparent-sizes") == 2 && objects("headroom") == 1 {
+            break page;
+        }
+        assert!(std::time::Instant::now() < deadline, "{page}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    // 64 KiB of body, and its key, headers and headroom.
+    let apparent = histogram(&page, "apparent-sizes");
+    assert!(apparent.contains(&("≤ 128 KiB".into(), 1)), "{apparent:?}");
+    let real = histogram(&page, "real-sizes");
+    assert_eq!(real.iter().map(|(_, n)| n).sum::<u64>(), 2, "{real:?}");
+    let headroom = histogram(&page, "headroom");
+    assert!(
+        headroom.contains(&("outgrown: withdrawn".into(), 0)),
+        "{headroom:?}"
+    );
+    assert!(page.contains("(1 never were)"), "{page}");
+}
+
 /// Through the Unix socket, as Firefox uses it: SOCKS5, then TLS or plain
 /// HTTP inside the tunnel. Both are cached like requests through the HTTP
 /// proxy, in the same cache entries.
@@ -661,6 +698,7 @@ async fn youtube_ads_are_kept_without_no_ads() {
     );
 }
 
+/// The value of a row of the proxy's status page.
 async fn status_row(client: &reqwest::Client, label: &str) -> String {
     let page = get(client, "http://local-proxy/", &[]).await.body;
     let row = format!("<tr><td>{label}<td>");
@@ -669,6 +707,24 @@ async fn status_row(client: &reqwest::Client, label: &str) -> String {
         .unwrap_or_else(|| panic!("no `{label}` row in {page}"))
         + row.len();
     page[start..].split('<').next().unwrap().to_string()
+}
+
+/// The rows of one of the status page's histograms: label and objects.
+fn histogram(page: &str, id: &str) -> Vec<(String, u64)> {
+    let Some(start) = page.find(&format!("<section id={id}>")) else {
+        return Vec::new();
+    };
+    let section = &page[start..];
+    let section = &section[..section.find("</section>").expect("a closed section")];
+    section
+        .split("<td class=l>")
+        .skip(1)
+        .map(|row| {
+            let label = row.split('<').next().unwrap().to_string();
+            let objects = row.split("<td class=n>").nth(1).unwrap();
+            (label, objects.split('<').next().unwrap().parse().unwrap())
+        })
+        .collect()
 }
 
 /// Wait until a row of the status page shows `expected`: the eviction

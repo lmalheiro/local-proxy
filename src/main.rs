@@ -6,6 +6,7 @@ mod admin;
 mod ads;
 mod ca;
 mod cache_policy;
+mod cache_stats;
 mod config;
 mod frontend;
 mod mitm;
@@ -132,7 +133,9 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
 
     // pingora's `Storage` methods take `&'static self`: the cache, its
     // eviction manager and its lock live as long as the process.
-    let cache = FsCache::new(FsCacheConfig::new(&args.cache_dir, None))
+    let cache_config = FsCacheConfig::new(&args.cache_dir, None);
+    let scanner = cache_stats::Scanner::new(args.cache_dir.clone(), cache_config.meta_headroom());
+    let cache = FsCache::new(cache_config)
         .map_err(|e| anyhow::anyhow!("cannot open the cache directory: {e}"))?;
     let cache: &'static FsCache = Box::leak(Box::new(cache));
     let eviction: &'static Manager = Box::leak(Box::new(Manager::new(args.cache_size)));
@@ -156,6 +159,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
             cache_dir: args.cache_dir.clone(),
             cache_size: args.cache_size,
             eviction,
+            scanner,
             mode,
             intercept: mitm.is_some(),
             no_ads: args.no_ads,

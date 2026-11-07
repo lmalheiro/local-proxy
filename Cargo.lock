@@ -1293,6 +1293,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "clap",
+ "crc32c",
  "directories",
  "durable-cache",
  "env_logger",
