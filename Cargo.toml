@@ -44,7 +44,7 @@ crc32c = "0.6"
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 tokio = { version = ">=1.40, <1.54", features = ["macros", "rt-multi-thread", "process"] }
-hyper = { version = "1", features = ["server", "http1"] }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 tokio-openssl = "0.6"

@@ -41,6 +41,7 @@ async fn firefox_caches_nothing_and_the_proxy_everything() {
     let proxy = Proxy::start(&origin, &[]).await;
     let mut firefox = Firefox::launch(&tools, Via::HttpProxy(proxy.port), &[&proxy.ca_pem()]).await;
     caches_nothing_and_the_proxy_everything(&mut firefox, &proxy, &origin).await;
+    websockets_echo(&mut firefox, &origin).await;
 }
 
 /// The same through the Unix socket, as Firefox uses it with the user
@@ -53,6 +54,7 @@ async fn firefox_through_the_unix_socket() {
     let socket = proxy.socket();
     let mut firefox = Firefox::launch(&tools, Via::Socket(&socket), &[&proxy.ca_pem()]).await;
     caches_nothing_and_the_proxy_everything(&mut firefox, &proxy, &origin).await;
+    websockets_echo(&mut firefox, &origin).await;
 
     // The proxy's own pages, through the socket too.
     firefox.navigate("http://local-proxy/").await;
@@ -62,6 +64,42 @@ async fn firefox_through_the_unix_socket() {
             .await,
         "local-proxy"
     );
+}
+
+/// A page's WebSocket through the proxy: `wss://` from an HTTPS page, to
+/// an origin with HTTP/1.1 only and to one that offers HTTP/2, and `ws://`
+/// from a plain page. Firefox talks HTTP/2 to the proxy when it can, and
+/// pingora does not take WebSockets over HTTP/2 (RFC 8441), so Firefox must
+/// open them over HTTP/1.1.
+async fn websockets_echo(firefox: &mut Firefox, origin: &Origin) {
+    for (page, url) in [
+        (
+            origin.https_url("/max-age"),
+            format!("wss://localhost:{}/ws", origin.https_port),
+        ),
+        (
+            origin.https_url("/max-age"),
+            format!("wss://localhost:{}/ws", origin.h2_port),
+        ),
+        (
+            origin.http_url("/max-age"),
+            format!("ws://localhost:{}/ws", origin.http_port),
+        ),
+    ] {
+        firefox.navigate(&page).await;
+        let answer = firefox
+            .evaluate(&format!(
+                "new Promise(resolve => {{
+                    const ws = new WebSocket('{url}');
+                    ws.onopen = () => ws.send('hello');
+                    ws.onmessage = event => {{ resolve(event.data); ws.close(); }};
+                    ws.onclose = event => resolve('closed: ' + event.code);
+                    setTimeout(() => resolve('timed out'), 10000);
+                }})"
+            ))
+            .await;
+        assert_eq!(answer, "echo: hello", "{url}");
+    }
 }
 
 /// Visit a page twice: it renders each time, Firefox fetches everything from

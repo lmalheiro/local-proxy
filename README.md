@@ -34,6 +34,9 @@ How it works, and why, is in [PLAN.md](PLAN.md).
   changed, that costs a `304`.
 - **HTTP/2** is used with the browser inside intercepted tunnels, and with
   origins that support it.
+- **WebSockets** (`ws://` and `wss://`) go through, and are never cached.
+  They stay open as long as the page and the server keep them open, however
+  long they stay idle.
 - **Two ways in:** an HTTP proxy on a TCP port, and a SOCKS5 proxy on a Unix
   socket (`--socket`), which only your own programs can use. Firefox can
   use either; Chromium only the TCP port. The user service uses the socket.
@@ -234,8 +237,10 @@ Good to know:
 3. **Check it:** <http://local-proxy/> shows the proxy's status: hit
    counts, what the cache holds against its size limit, and what it has
    evicted. Histograms from a scan of the cache directory follow:
-   - the objects' sizes as files, which is what the size limit counts;
-   - their sizes on disk, in whole blocks;
+   - the objects' sizes as files, which is what the size limit counts,
+     and how much more disk space the objects of each size take;
+   - their sizes on disk, in whole blocks, and each size's share of the
+     disk space;
    - how revalidations changed the headroom each object keeps for its
      headers.
 
@@ -335,4 +340,6 @@ and a local origin, over both HTTP and HTTPS. They check the following:
 - `--no-ads` on a local stand-in for YouTube
 - SOCKS5 over the Unix socket: HTTPS and plain HTTP, the socket's
   permissions, and the socket on its own
+- WebSockets every way in, to origins with and without HTTP/2, and left
+  idle
 - the status page: the eviction manager's figures, and the histograms

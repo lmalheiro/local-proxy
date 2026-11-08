@@ -47,6 +47,8 @@ pub struct ProxySettings {
     pub no_ads: bool,
     /// Addresses to use instead of looking these hosts up (tests).
     pub resolve: Vec<(String, IpAddr)>,
+    /// How long to wait for each read of a request body from the browser.
+    pub client_read_timeout: Duration,
     pub admin: admin::Info,
 }
 
@@ -237,6 +239,12 @@ impl ProxyHttp for LocalProxy {
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
         self.stats.requests.fetch_add(1, Ordering::Relaxed);
+        // Once upgraded, a WebSocket is read from the browser like a request
+        // body, and a page may not send anything for minutes: pingora's read
+        // timeout would close it. The origin side has no read timeout.
+        let timeout =
+            (!is_websocket(session.req_header())).then_some(self.settings.client_read_timeout);
+        session.set_read_timeout(timeout);
         match self.route(session) {
             Route::Origin(target, origin_form) => {
                 if self.settings.no_ads {
@@ -329,12 +337,18 @@ impl ProxyHttp for LocalProxy {
         cache_policy::variance(meta.response_header(), req, self.settings.mode)
     }
 
-    async fn upstream_peer(&self, _session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
+    async fn upstream_peer(&self, session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
         let target = ctx.target()?;
         let addr = self.resolve(target).await?;
         let mut peer = HttpPeer::new(addr, target.scheme == Scheme::Https, target.sni());
-        // Offer HTTP/2 to TLS origins, falling back to HTTP/1.1.
-        peer.options.set_http_version(2, 1);
+        // Offer HTTP/2 to TLS origins, falling back to HTTP/1.1. A WebSocket
+        // handshake is an HTTP/1.1 upgrade: over HTTP/2 the origin would
+        // answer it as a plain GET.
+        if is_websocket(session.req_header()) {
+            peer.options.set_http_version(1, 1);
+        } else {
+            peer.options.set_http_version(2, 1);
+        }
         peer.options.connection_timeout = Some(CONNECT_TIMEOUT);
         peer.options.total_connection_timeout = Some(TOTAL_CONNECT_TIMEOUT);
         if let Some(ca) = &self.settings.upstream_ca {
@@ -447,4 +461,11 @@ impl ProxyHttp for LocalProxy {
             None => log::info!(target: "access", "{method} {target}{path} {status} {cache}{note}"),
         }
     }
+}
+
+/// A WebSocket handshake: the only upgrade pingora forwards by default.
+fn is_websocket(req: &RequestHeader) -> bool {
+    req.headers
+        .get(UPGRADE)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
 }

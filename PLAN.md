@@ -160,6 +160,17 @@ intercepted HTTPS go through the same cache logic.
     current request's variance. If the answer is `None`, it serves that
     object, whatever variance it was stored with. So any variance key we add
     must be present for every request, even when empty.
+14. **pingora sends a WebSocket handshake over HTTP/2 if the origin offers
+    it.** The handshake is an HTTP/1.1 upgrade and means nothing in HTTP/2,
+    so the origin answers it as a plain GET: echo.websocket.org sent its
+    web page, ws.postman-echo.com a 404. pingora does not fall back by
+    itself. It also cannot take a WebSocket over HTTP/2 from the browser
+    (RFC 8441); Firefox then opens it over HTTP/1.1, which works.
+15. **pingora's read timeout on the browser side (60 s) also applies to an
+    upgraded connection**, which is read like a request body. A WebSocket
+    on which the page sent nothing for a minute was closed
+    (`Downstream ReadTimedout … reading body`). The origin side has no
+    read timeout.
 
 ---
 
@@ -209,9 +220,16 @@ src/
                    reload detection, browser header rewrite
   ads.rs           --no-ads: which YouTube responses to clean, the
                    cleaning, and the downstream module that does it
-  admin.rs         local pages: /, /ca.crt, /proxy.pac
-  cache_stats.rs   the status page's scan of the cache directory: object
-                   sizes, and the headroom revalidations used
+  admin/           local pages: /, /ca.crt, /proxy.pac
+    mod.rs           routing, the PAC file
+    status.rs        the status page, styled by status.css
+    histograms.rs    the status page's histograms
+  cache_stats/     the status page's scan of the cache directory
+    mod.rs           what a scan found, and the scan itself
+    histogram.rs     the buckets: sizes, headroom changes
+    record.rs        durable-cache's records: everything that depends on
+                     their format (D9)
+    scanner.rs       one scan at a time, reused for 3 s
 tests/
   e2e.rs
 ```
@@ -314,7 +332,13 @@ so every later hook uses the same values.
     `Range` headers and adding its own validators when revalidating
     (`pingora_cache::filters::upstream::request_filter`).
 - WebSocket (`Upgrade:`) and other non-GET/HEAD methods are proxied
-  unchanged, without the cache.
+  unchanged, without the cache. Two findings (14 and 15) make WebSockets
+  need care:
+  - `upstream_peer` offers the origin HTTP/1.1 only for a WebSocket
+    handshake;
+  - `request_filter` lifts the browser side's read timeout for one, and
+    keeps pingora's 60 s for everything else (a hidden
+    `--client-read-timeout` lets the tests shorten it).
 
 ### 5.5 Cache wiring
 
@@ -419,7 +443,7 @@ Known side effects:
 - Service-worker `CacheStorage` is controlled by page scripts. It is not the
   HTTP cache, so this proxy cannot control it.
 
-### 5.9 Admin endpoints (`admin.rs`, served from `request_filter`)
+### 5.9 Admin endpoints (`admin/`, served from `request_filter`)
 
 These answer origin-form requests to the proxy itself, and the magic host
 `http://local-proxy/`:
@@ -428,8 +452,12 @@ These answer origin-form requests to the proxy itself, and the magic host
   `--no-ads` how many responses YouTube ads were removed from), and three
   histograms (D9):
   - **apparent size:** each object's file length, which is what the
-    eviction manager counts against the cache size;
-  - **real size:** the disk space each file takes, in whole blocks;
+    eviction manager counts against the cache size. An *Extra* column
+    gives how much more disk space each row's objects take. The scan adds
+    up their real sizes by apparent size, because a small object falls in
+    another row by its real size: 1.1 KiB of file takes a 4 KiB block;
+  - **real size:** the disk space each file takes, in whole blocks, with
+    each row's *Share* of the total;
   - **revalidation headroom:** durable-cache keeps 512 B of headroom
     after each record's metadata, so a `304` can rewrite the headers in
     place. A revalidation whose headers outgrow it withdraws the record,
@@ -437,7 +465,7 @@ These answer origin-form requests to the proxy itself, and the magic host
     changed the headroom, for objects whose `updated` time is later than
     their `created` time, plus the withdrawn records still on disk.
 
-  `cache_stats.rs` scans the cache directory to get them. It reads each
+  `cache_stats/` scans the cache directory to get them. It reads each
   record's 44-byte header and its key and metadata, and checks both
   CRC-32Cs as durable-cache does. pingora compresses the stored headers,
   so the headroom moves less than the headers' text does. The scan runs
@@ -610,6 +638,12 @@ Each phase ends with a working build and tests.
     - SOCKS5 over a Unix socket: HTTPS and plain HTTP, the `Host` check,
       the socket's modes, the socket on its own, and a regular file that
       is never taken for the socket (§12.3)
+    - WebSockets: `wss://` and `ws://`, through CONNECT and through the
+      socket, to an origin port that speaks HTTP/1.1 only and to one that
+      offers HTTP/2. The origin echoes each message. One stays open through
+      pauses longer than the read timeout, while a request body stalled as
+      long is cut. Firefox opens all three kinds from a page, through both
+      ways in.
     - `--no-ads`: the origin also stands in for `www.youtube.com` (a hidden
       `--resolve` option points the proxy at it). Its watch page and player
       response come back without their ads, fetched without
@@ -680,7 +714,7 @@ Agreed on 2026-10-22.
 | D6 | True transparent mode (iptables REDIRECT, no browser setup) | **Out of scope** (no objection raised). The design allows a second listener later (SO_ORIGINAL_DST + SNI → same `HttpProxy`). |
 | D7 | YouTube ads (`--no-ads`, asked for on 2026-11-06): block hosts, or edit responses | **Edit YouTube's JSON** (§5.12). Video ads stream from the same servers as the videos, so blocking hosts cannot remove them. |
 | D8 | Per-user service: TCP port or Unix socket (2026-11-06) | **Unix socket, as SOCKS5**, and no TCP port by default: only Firefox is used, it can only use a socket as a SOCKS proxy, and a socket is private to its user (§12.3). `--listen` adds TCP for Chromium. |
-| D9 | Histograms of the cache (2026-11-07): an API in durable-cache, or read its records | **Read the records**, in `cache_stats.rs`. durable-cache 0.1 has no API for this. Its record format is fixed by its specification, and the unit tests write their records through durable-cache itself, so a format change fails them. A statistics API in durable-cache would remove this coupling. |
+| D9 | Histograms of the cache (2026-11-07): an API in durable-cache, or read its records | **Read the records**, in `cache_stats/record.rs`. durable-cache 0.1 has no API for this. Its record format is fixed by its specification, and the unit tests write their records through durable-cache itself, so a format change fails them. A statistics API in durable-cache would remove this coupling. |
 
 ---
 
@@ -701,7 +735,7 @@ Agreed on 2026-10-22.
   removed (§5.12).
 - The status page's histograms read durable-cache's record format
   directly (D9). A new format revision makes every record "unreadable"
-  there until `cache_stats.rs` follows it.
+  there until `cache_stats/record.rs` follows it.
 
 ---
 

@@ -1,0 +1,70 @@
+/* The status page. Colors are tokens, with their own steps in dark mode.
+   Histogram bars are thin, square at the baseline and rounded at the end;
+   a row lights up under the pointer, and its title gives the figures
+   again. */
+:root {
+  color-scheme: light;
+  --surface: #fcfcfb;
+  --ink: #0b0b0b;
+  --ink-2: #52514e;
+  --muted: #898781;
+  --axis: #c3c2b7;
+  --hover: rgba(11, 11, 11, .05);
+  --bar: #2a78d6;
+  --used: #e34948;
+  --freed: #2a78d6;
+  --same: #898781;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --surface: #1a1a19;
+    --ink: #f0efec;
+    --ink-2: #c3c2b7;
+    --axis: #383835;
+    --hover: rgba(255, 255, 255, .06);
+    --bar: #3987e5;
+    --used: #e66767;
+    --freed: #3987e5;
+  }
+}
+body {
+  background: var(--surface);
+  color: var(--ink);
+  font: 15px/1.5 system-ui, sans-serif;
+  max-width: 40em;
+  margin: 2em auto;
+  padding: 0 1em;
+}
+td { padding: .2em 1em .2em 0 }
+td:first-child { white-space: nowrap }
+h2 { font-size: 1.15em; margin: 1.8em 0 .3em }
+h3 { font-size: 1em; margin: 1.4em 0 .2em }
+.note { color: var(--ink-2) }
+
+/* Histograms */
+.hist { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums }
+.hist th { font-weight: normal; color: var(--muted); text-align: left; padding: .1em .75em .1em 0 }
+.hist td { padding: .1em .75em .1em 0 }
+.hist .n { text-align: right; white-space: nowrap }
+.hist .l { white-space: nowrap; color: var(--ink-2) }
+.hist td.b { border-left: 1px solid var(--axis); padding: 3px 0 }
+/* The same column widths in both tables of sizes, so that their bars line
+   up: size, change, objects, total, and the last column. */
+.hist .s { width: 4.6em }
+.hist .c { width: 9.5em }
+.hist .k { width: 3.6em }
+.hist .t { width: 4.8em }
+.hist .x { width: 3.6em }
+.hist i {
+  display: block;
+  height: 12px;
+  min-width: 2px;
+  border-radius: 0 4px 4px 0;
+  background: var(--bar);
+}
+.hist .used i { background: var(--used) }
+.hist .freed i { background: var(--freed) }
+.hist .same i { background: var(--same) }
+.hist tr:hover td { background: var(--hover) }
+.hist .sum th, .hist .sum td { border-top: 1px solid var(--axis); color: var(--ink) }

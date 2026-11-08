@@ -130,6 +130,12 @@ pub struct RunArgs {
     #[arg(long, hide = true, value_parser = parse_resolve)]
     pub resolve: Vec<(String, IpAddr)>,
 
+    /// How long to wait for each read of a request body from a browser, in
+    /// seconds; WebSockets wait as long as they stay open. Pingora's own
+    /// default. Meant for tests.
+    #[arg(long, hide = true, default_value_t = 60)]
+    pub client_read_timeout: u64,
+
     /// Pingora's own options: `-c` reads a configuration file, `-u` takes
     /// over the listening socket of a running instance, `-d` daemonizes.
     #[command(flatten)]

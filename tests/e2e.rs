@@ -5,7 +5,7 @@ mod support;
 
 use std::os::unix::fs::PermissionsExt;
 
-use support::{Listen, Origin, Proxy, exchange, get, post, tls_over};
+use support::{Listen, Origin, Proxy, exchange, get, post, tls_over, websocket_echo};
 use tokio::io::AsyncWriteExt;
 
 /// What every response to the browser must say.
@@ -311,6 +311,104 @@ async fn request_must_name_the_tunnel_host() {
     assert_eq!(origin.hits("/max-age"), 0);
 }
 
+/// WebSockets work every way a browser reaches the proxy: `wss://` and
+/// `ws://`, through CONNECT and through the Unix socket. They are never
+/// cached.
+#[tokio::test(flavor = "multi_thread")]
+async fn websockets() {
+    let origin = Origin::start().await;
+    let proxy = Proxy::start_listening(&origin, Listen::TcpAndSocket, &[]).await;
+    let wss = format!("wss://localhost:{}/ws", origin.https_port);
+    let ws = format!("ws://localhost:{}/ws", origin.http_port);
+    let connect =
+        |port: u16| format!("CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n");
+
+    // CONNECT, then TLS, which the proxy intercepts.
+    let mut tcp = proxy.connect().await;
+    let reply = exchange(&mut tcp, &connect(origin.https_port)).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let tls = tls_over(tcp, "localhost", &proxy.ca_pem()).await;
+    assert_eq!(websocket_echo(tls, &wss, "one").await, "echo: one");
+
+    // CONNECT to a plain port: the tunnel passes it through.
+    let mut tcp = proxy.connect().await;
+    let reply = exchange(&mut tcp, &connect(origin.http_port)).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert_eq!(websocket_echo(tcp, &ws, "two").await, "echo: two");
+
+    // Through the socket, as Firefox uses it: TLS is intercepted, and plain
+    // HTTP goes through the proxy's HTTP side.
+    let tunnel = proxy.tunnel("localhost", origin.https_port).await;
+    let tls = tls_over(tunnel, "localhost", &proxy.ca_pem()).await;
+    assert_eq!(websocket_echo(tls, &wss, "three").await, "echo: three");
+    let tunnel = proxy.tunnel("localhost", origin.http_port).await;
+    assert_eq!(websocket_echo(tunnel, &ws, "four").await, "echo: four");
+
+    // An origin that offers HTTP/2, as most do: the handshake still goes
+    // over HTTP/1.1, the only version that carries it.
+    let h2 = format!("wss://localhost:{}/ws", origin.h2_port);
+    let mut tcp = proxy.connect().await;
+    let reply = exchange(&mut tcp, &connect(origin.h2_port)).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let tls = tls_over(tcp, "localhost", &proxy.ca_pem()).await;
+    assert_eq!(websocket_echo(tls, &h2, "five").await, "echo: five");
+    let tunnel = proxy.tunnel("localhost", origin.h2_port).await;
+    let tls = tls_over(tunnel, "localhost", &proxy.ca_pem()).await;
+    assert_eq!(websocket_echo(tls, &h2, "six").await, "echo: six");
+    // Other requests to it still use HTTP/2, where the origin sees the
+    // whole URI and no `Host` header.
+    let url = format!("https://localhost:{}/echo", origin.h2_port);
+    let page = get(&proxy.client(), &url, &[]).await;
+    assert_eq!(page.body, format!("GET {url} host="));
+
+    assert_eq!(origin.hits("/ws"), 6);
+}
+
+/// A WebSocket stays open while the page sends nothing for longer than the
+/// browser side's read timeout, which still cuts a stalled request body.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_websocket_stays_open() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let origin = Origin::start().await;
+    let proxy = Proxy::start_listening(
+        &origin,
+        Listen::TcpAndSocket,
+        &["--client-read-timeout", "1"],
+    )
+    .await;
+    let tunnel = proxy.tunnel("localhost", origin.https_port).await;
+    let tls = tls_over(tunnel, "localhost", &proxy.ca_pem()).await;
+    let url = format!("wss://localhost:{}/ws", origin.https_port);
+    let (mut ws, _) = tokio_tungstenite::client_async(&url, tls).await.unwrap();
+    for message in ["after a pause", "after another"] {
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        ws.send(Message::text(message)).await.unwrap();
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => assert_eq!(text.as_str(), format!("echo: {message}")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // A request body that stalls as long is cut short: the origin never
+    // answers it.
+    let mut tcp = proxy.connect().await;
+    let head = format!(
+        "POST http://localhost:{0}/echo HTTP/1.1\r\nHost: localhost:{0}\r\nContent-Length: 10\r\n\r\nhalf",
+        origin.http_port
+    );
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let _ = tcp.write_all(b" more!").await;
+    let mut reply = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut reply)).await;
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(!reply.starts_with("HTTP/1.1 200"), "{reply}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn connect_after_plain_requests_on_one_connection() {
     let origin = Origin::start().await;
@@ -467,6 +565,13 @@ async fn status_page_shows_sizes_and_headroom() {
     assert!(apparent.contains(&("≤ 128 KiB".into(), 1)), "{apparent:?}");
     let real = histogram(&page, "real-sizes");
     assert_eq!(real.iter().map(|(_, n)| n).sum::<u64>(), 2, "{real:?}");
+    // Their extra space on disk, and each row's share of it all.
+    assert!(page.contains(">Extra<"), "{page}");
+    assert!(
+        page.contains("<th>All<td><td class=n>2<td class=n>"),
+        "{page}"
+    );
+    assert!(page.contains("<td class=n>100 %</table>"), "{page}");
     let headroom = histogram(&page, "headroom");
     assert!(
         headroom.contains(&("outgrown: withdrawn".into(), 0)),
@@ -635,7 +740,8 @@ async fn no_ads_removes_youtube_ads() {
 
     // The watch page: the ads in its scripts are gone, the rest is as it was.
     let page = get(&client, &format!("{youtube}/watch?v=x"), &NAVIGATION).await;
-    assert_eq!(page.status, 200);
+    assert_eq!(page.status, 200, "{}", page.body);
+    println!("ECHO {}", page.body);
     assert_eq!(page.body, support::WATCH_HTML_CLEANED);
     // The proxy reads the page, so it asked for it uncompressed; and a
     // cleaned page is not stored.

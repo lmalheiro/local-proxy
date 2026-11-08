@@ -12,23 +12,28 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full};
-use hyper::server::conn::http1;
+use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use openssl::asn1::Asn1Time;
 use openssl::bn::{BigNum, MsbOption};
 use openssl::ec::{EcGroup, EcKey};
 use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private};
-use openssl::ssl::{Ssl, SslAcceptor, SslConnector, SslMethod};
+use openssl::ssl::{AlpnError, Ssl, SslAcceptor, SslConnector, SslMethod, select_next_proto};
 use openssl::x509::extension::{BasicConstraints, KeyUsage, SubjectAlternativeName};
 use openssl::x509::{X509, X509Builder, X509NameBuilder};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::Role;
 
 // ---------------------------------------------------------------------------
 // Origin
@@ -37,6 +42,9 @@ use tokio::net::{TcpListener, TcpStream, UnixStream};
 pub struct Origin {
     pub http_port: u16,
     pub https_port: u16,
+    /// Also HTTPS, but offering HTTP/2 as most origins do. `https_port`
+    /// speaks HTTP/1.1 only.
+    pub h2_port: u16,
     hits: Arc<Mutex<HashMap<String, usize>>>,
     /// The CA that signed the origin's certificate, as a PEM file.
     pub ca_file: PathBuf,
@@ -54,16 +62,25 @@ impl Origin {
         let ca_file = dir.path().join("origin-ca.pem");
         std::fs::write(&ca_file, &ca_pem).unwrap();
 
-        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
-        acceptor.set_certificate(&cert).unwrap();
-        acceptor.set_private_key(&key).unwrap();
-        let acceptor = Arc::new(acceptor.build());
+        let acceptor = |h2: bool| {
+            let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+            acceptor.set_certificate(&cert).unwrap();
+            acceptor.set_private_key(&key).unwrap();
+            if h2 {
+                acceptor.set_alpn_select_callback(|_, offered| {
+                    select_next_proto(b"\x02h2\x08http/1.1", offered).ok_or(AlpnError::NOACK)
+                });
+            }
+            Arc::new(acceptor.build())
+        };
 
         let hits = Arc::new(Mutex::new(HashMap::new()));
         let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let https = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_port = http.local_addr().unwrap().port();
         let https_port = https.local_addr().unwrap().port();
+        let h2_port = h2.local_addr().unwrap().port();
 
         let h = hits.clone();
         tokio::spawn(async move {
@@ -73,23 +90,31 @@ impl Origin {
                 tokio::spawn(async move { serve(tcp, h).await });
             }
         });
-        let h = hits.clone();
-        tokio::spawn(async move {
-            loop {
-                let (tcp, _) = https.accept().await.unwrap();
-                let (h, acceptor) = (h.clone(), acceptor.clone());
-                tokio::spawn(async move {
-                    let ssl = Ssl::new(acceptor.context()).unwrap();
-                    let mut tls = tokio_openssl::SslStream::new(ssl, tcp).unwrap();
-                    if Pin::new(&mut tls).accept().await.is_ok() {
-                        serve(tls, h).await;
-                    }
-                });
-            }
-        });
+        for (listener, acceptor) in [(https, acceptor(false)), (h2, acceptor(true))] {
+            let h = hits.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let (h, acceptor) = (h.clone(), acceptor.clone());
+                    tokio::spawn(async move {
+                        let ssl = Ssl::new(acceptor.context()).unwrap();
+                        let mut tls = tokio_openssl::SslStream::new(ssl, tcp).unwrap();
+                        if Pin::new(&mut tls).accept().await.is_err() {
+                            return;
+                        }
+                        if tls.ssl().selected_alpn_protocol() == Some(b"h2") {
+                            serve_h2(tls, h).await;
+                        } else {
+                            serve(tls, h).await;
+                        }
+                    });
+                }
+            });
+        }
         Origin {
             http_port,
             https_port,
+            h2_port,
             hits,
             ca_file,
             ca_pem,
@@ -111,25 +136,103 @@ impl Origin {
     }
 }
 
-async fn serve<S>(io: S, hits: Arc<Mutex<HashMap<String, usize>>>)
+type Hits = Arc<Mutex<HashMap<String, usize>>>;
+
+async fn serve<S>(io: S, hits: Hits)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let service = service_fn(move |req: Request<hyper::body::Incoming>| {
-        let hits = hits.clone();
-        async move {
-            let (parts, body) = req.into_parts();
-            let body = body
-                .collect()
-                .await
-                .map(|b| b.to_bytes())
-                .unwrap_or_default();
-            Ok::<_, Infallible>(respond(Request::from_parts(parts, body), &hits))
-        }
-    });
+    let service = service_fn(move |req| handle(req, hits.clone()));
     let _ = http1::Builder::new()
         .serve_connection(TokioIo::new(io), service)
+        .with_upgrades()
         .await;
+}
+
+async fn serve_h2<S>(io: S, hits: Hits)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service = service_fn(move |req| handle(req, hits.clone()));
+    let _ = http2::Builder::new(TokioExecutor::new())
+        .serve_connection(TokioIo::new(io), service)
+        .await;
+}
+
+async fn handle(
+    req: Request<hyper::body::Incoming>,
+    hits: Hits,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    if req.uri().path() == "/ws" {
+        *hits.lock().unwrap().entry("/ws".to_string()).or_default() += 1;
+        return Ok(websocket(req));
+    }
+    let (parts, body) = req.into_parts();
+    let body = body
+        .collect()
+        .await
+        .map(|b| b.to_bytes())
+        .unwrap_or_default();
+    Ok(respond(Request::from_parts(parts, body), &hits))
+}
+
+/// `/ws`: a WebSocket that answers each message with `echo: ` and the
+/// message.
+fn websocket(req: Request<hyper::body::Incoming>) -> Response<Full<Bytes>> {
+    let upgrade = req
+        .headers()
+        .get("upgrade")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
+    let Some(key) = req.headers().get("sec-websocket-key").filter(|_| upgrade) else {
+        let mut resp = Response::new(Full::new(Bytes::from_static(b"not a WebSocket")));
+        *resp.status_mut() = StatusCode::BAD_REQUEST;
+        return resp;
+    };
+    let accept = derive_accept_key(key.as_bytes());
+    tokio::spawn(async move {
+        let Ok(upgraded) = hyper::upgrade::on(req).await else {
+            return;
+        };
+        let mut ws =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+        while let Some(Ok(message)) = ws.next().await {
+            let echo = match message {
+                Message::Text(text) => Message::text(format!("echo: {}", text.as_str())),
+                Message::Binary(data) => Message::binary([b"echo: ", &data[..]].concat()),
+                Message::Close(_) => break,
+                _ => continue,
+            };
+            if ws.send(echo).await.is_err() {
+                break;
+            }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-accept", accept)
+        .body(Full::default())
+        .unwrap()
+}
+
+/// Open a WebSocket to `url` over `stream`, send `message`, and return the
+/// answer.
+pub async fn websocket_echo<S>(stream: S, url: &str, message: &str) -> String
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut ws, response) = tokio_tungstenite::client_async(url, stream)
+        .await
+        .unwrap_or_else(|e| panic!("WebSocket handshake with {url}: {e}"));
+    assert_eq!(response.status(), 101);
+    ws.send(Message::text(message)).await.unwrap();
+    let answer = match ws.next().await {
+        Some(Ok(Message::Text(text))) => text.as_str().to_string(),
+        other => panic!("no answer from {url}: {other:?}"),
+    };
+    ws.close(None).await.unwrap();
+    answer
 }
 
 fn respond(req: Request<Bytes>, hits: &Mutex<HashMap<String, usize>>) -> Response<Full<Bytes>> {
