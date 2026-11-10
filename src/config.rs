@@ -136,6 +136,11 @@ pub struct RunArgs {
     #[arg(long, hide = true, default_value_t = 60)]
     pub client_read_timeout: u64,
 
+    /// How long a connection to an origin may wait unused for its next
+    /// request, in seconds, before it is closed. Meant for tests.
+    #[arg(long, hide = true, default_value_t = 60)]
+    pub upstream_idle_timeout: u64,
+
     /// Pingora's own options: `-c` reads a configuration file, `-u` takes
     /// over the listening socket of a running instance, `-d` daemonizes.
     #[command(flatten)]

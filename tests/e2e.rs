@@ -5,7 +5,7 @@ mod support;
 
 use std::os::unix::fs::PermissionsExt;
 
-use support::{Listen, Origin, Proxy, exchange, get, post, tls_over, websocket_echo};
+use support::{Listen, Origin, Proxy, Relay, exchange, get, post, tls_over, websocket_echo};
 use tokio::io::AsyncWriteExt;
 
 /// What every response to the browser must say.
@@ -407,6 +407,26 @@ async fn an_idle_websocket_stays_open() {
     let _ = tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut reply)).await;
     let reply = String::from_utf8_lossy(&reply);
     assert!(!reply.starts_with("HTTP/1.1 200"), "{reply}");
+}
+
+/// A connection to an origin that sat unused may have died without a word.
+/// Once it has been idle a while, the next request goes on a new one
+/// instead of hanging on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_origin_connections_are_not_reused() {
+    let origin = Origin::start().await;
+    let proxy = Proxy::start(&origin, &["--upstream-idle-timeout", "1"]).await;
+    let client = proxy.client();
+    // HTTP/1.1, then HTTP/2.
+    for port in [origin.https_port, origin.h2_port] {
+        let relay = Relay::start(port).await;
+        let url = format!("https://localhost:{}/no-store", relay.port);
+        assert_eq!(get(&client, &url, &[]).await.status, 200);
+        relay.go_quiet();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert_eq!(get(&client, &url, &[]).await.status, 200);
+        assert_eq!(relay.connections(), 2);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

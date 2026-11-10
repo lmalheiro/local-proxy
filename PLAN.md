@@ -19,6 +19,7 @@ from the original plan in these places, each corrected in its section below:
 | §5.6 | Shared mode never stores responses with `Set-Cookie` | Both modes store them **without** the cookie. Many CDNs set tracking cookies on cacheable pages and images (Wikipedia, for example), so the original rule left much of the web uncached. |
 | §5.11 | Intercept port 443 only by default | Every TLS tunnel by default; `--intercept-ports` narrows it. Sites on other ports (8443…) would otherwise never be cached. |
 | §3 | — | Finding 12: tokio ≥ 1.54 crashes pingora 0.9.0 on every connection, so tokio is pinned below 1.54. |
+| §5.4 | — | Finding 16: connections to origins leave the pool after 60 s idle, with TCP keepalive and a 20 s limit on unacknowledged data. A pooled connection that had died silently stalled tesourodireto.com.br for a quarter of an hour. |
 
 Added since, on request:
 - the status page shows the eviction manager's figures (§5.9);
@@ -171,6 +172,23 @@ intercepted HTTPS go through the same cache logic.
     on which the page sent nothing for a minute was closed
     (`Downstream ReadTimedout … reading body`). The origin side has no
     read timeout.
+16. **pingora keeps idle connections to origins until the origin closes
+    them, and reuses them without a check.** A connection that died
+    silently while idle stays in the pool: a router forgot it, or the
+    origin dropped it and its goodbye never arrived. The next request sent
+    on it hangs. The kernel resends it for a quarter of an hour
+    (`tcp_retries2`) before pingora sees `ETIMEDOUT` and retries, maybe on
+    another dead connection. Cloudflare drops the packets of a connection
+    it no longer knows instead of resetting it. Seen on 2026-11-10 with
+    tesourodireto.com.br, behind Cloudflare: the page stalled, and its
+    stuck connections had sat idle for 50 to 60 minutes. Measured the same
+    day on this network: over IPv4, through the home router's NAT, an
+    idle connection to Cloudflare still worked after 240 s but went silent
+    by 390 s. Cloudflare's own close of an idle HTTP/1.1 connection, at
+    400 s, never arrived. Over IPv6 the close arrived. So the router
+    forgets an idle connection after 4 to 6.5 minutes. Firefox avoids
+    this on its own: it pings an HTTP/2 connection idle for over 58 s
+    before trusting it, and it reaches Cloudflare over HTTP/3.
 
 ---
 
@@ -339,6 +357,15 @@ so every later hook uses the same values.
   - `request_filter` lifts the browser side's read timeout for one, and
     keeps pingora's 60 s for everything else (a hidden
     `--client-read-timeout` lets the tests shorten it).
+- Connections to origins (finding 16), set in `upstream_peer`:
+  - `idle_timeout` of 60 s: a connection idle that long is closed, not
+    reused (a hidden `--upstream-idle-timeout` lets the tests shorten
+    it);
+  - TCP keepalive after 60 s of silence keeps a router from forgetting a
+    long-lived connection, such as a WebSocket's;
+  - `TCP_USER_TIMEOUT` of 20 s: a connection that dies in use fails
+    within 20 s instead of the kernel's quarter of an hour, and pingora
+    retries the request on a new one.
 
 ### 5.5 Cache wiring
 
@@ -644,6 +671,11 @@ Each phase ends with a working build and tests.
       pauses longer than the read timeout, while a request body stalled as
       long is cut. Firefox opens all three kinds from a page, through both
       ways in.
+    - Origin connections that go quiet in the pool, over HTTP/1.1 and
+      HTTP/2: a relay in front of the origin keeps them open but carries
+      nothing more on them. Once they have been idle past the (shortened)
+      timeout, the next request goes on a new connection. Without the
+      timeout it hangs (finding 16).
     - `--no-ads`: the origin also stands in for `www.youtube.com` (a hidden
       `--resolve` option points the proxy at it). Its watch page and player
       response come back without their ads, fetched without

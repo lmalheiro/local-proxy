@@ -8,6 +8,7 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -30,6 +31,7 @@ use openssl::x509::{X509, X509Builder, X509NameBuilder};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::sync::watch;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -133,6 +135,55 @@ impl Origin {
 
     pub fn https_url(&self, path: &str) -> String {
         format!("https://localhost:{}{path}", self.https_port)
+    }
+}
+
+/// A TCP relay to one of the origin's ports, whose connections can go
+/// quiet: open, but carrying nothing more, like connections a router has
+/// forgotten. Connections opened afterwards carry traffic as usual.
+pub struct Relay {
+    pub port: u16,
+    quiet: Arc<watch::Sender<()>>,
+    connections: Arc<AtomicUsize>,
+}
+
+impl Relay {
+    pub async fn start(to: u16) -> Relay {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let quiet = Arc::new(watch::Sender::new(()));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (q, count) = (quiet.clone(), connections.clone());
+        tokio::spawn(async move {
+            loop {
+                let (mut inbound, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut quiet = q.subscribe();
+                tokio::spawn(async move {
+                    let mut outbound = TcpStream::connect(("127.0.0.1", to)).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                        // Hold both ends open until the test ends.
+                        _ = quiet.changed() => std::future::pending::<()>().await,
+                    }
+                });
+            }
+        });
+        Relay {
+            port,
+            quiet,
+            connections,
+        }
+    }
+
+    /// Make the connections open so far go quiet.
+    pub fn go_quiet(&self) {
+        self.quiet.send_replace(());
+    }
+
+    /// How many connections the relay has had.
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
     }
 }
 

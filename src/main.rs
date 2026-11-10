@@ -155,6 +155,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         no_ads: args.no_ads,
         resolve: args.resolve,
         client_read_timeout: Duration::from_secs(args.client_read_timeout),
+        upstream_idle_timeout: Duration::from_secs(args.upstream_idle_timeout),
         admin: admin::Info {
             ca_pem: ca.cert_pem().to_vec().into(),
             cache_dir: args.cache_dir.clone(),

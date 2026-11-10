@@ -18,6 +18,7 @@ use pingora::cache::{CacheKey, CacheMeta, CachePhase, ForcedFreshness, HitHandle
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::modules::http::HttpModules;
 use pingora::modules::http::compression::ResponseCompressionBuilder;
+use pingora::protocols::TcpKeepalive;
 use pingora::protocols::tls::CaType;
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
@@ -32,6 +33,21 @@ use crate::target::{
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TOTAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// TCP keepalive on connections to origins. Probes after a minute of
+/// silence keep a router from forgetting a long-lived connection, such as a
+/// WebSocket's; and data left unacknowledged for 20 s closes a connection
+/// that died anyway, instead of the kernel's quarter of an hour, so that
+/// pingora retries the request on a new one.
+fn tcp_keepalive() -> TcpKeepalive {
+    TcpKeepalive {
+        idle: Duration::from_secs(60),
+        interval: Duration::from_secs(15),
+        count: 4,
+        #[cfg(target_os = "linux")]
+        user_timeout: Duration::from_secs(20),
+    }
+}
 
 /// Everything the proxy needs, fixed at startup.
 pub struct ProxySettings {
@@ -49,6 +65,13 @@ pub struct ProxySettings {
     pub resolve: Vec<(String, IpAddr)>,
     /// How long to wait for each read of a request body from the browser.
     pub client_read_timeout: Duration,
+    /// How long a connection to an origin may wait unused for its next
+    /// request. One idle for long may have died without a word: a router
+    /// forgets idle connections, and Cloudflare silently drops the packets
+    /// of one it no longer knows, so a request sent on it would hang until
+    /// the kernel gives up, a quarter of an hour later. Firefox, likewise,
+    /// pings an HTTP/2 connection idle for over 58 s before it trusts it.
+    pub upstream_idle_timeout: Duration,
     pub admin: admin::Info,
 }
 
@@ -351,6 +374,8 @@ impl ProxyHttp for LocalProxy {
         }
         peer.options.connection_timeout = Some(CONNECT_TIMEOUT);
         peer.options.total_connection_timeout = Some(TOTAL_CONNECT_TIMEOUT);
+        peer.options.idle_timeout = Some(self.settings.upstream_idle_timeout);
+        peer.options.tcp_keepalive = Some(tcp_keepalive());
         if let Some(ca) = &self.settings.upstream_ca {
             peer.options.ca = Some(ca.clone());
         }

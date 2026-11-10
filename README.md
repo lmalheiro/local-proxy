@@ -342,4 +342,6 @@ and a local origin, over both HTTP and HTTPS. They check the following:
   permissions, and the socket on its own
 - WebSockets every way in, to origins with and without HTTP/2, and left
   idle
+- connections to origins that die silently while idle: the next request
+  goes on a new connection instead of hanging
 - the status page: the eviction manager's figures, and the histograms
