@@ -5,7 +5,8 @@ configured to use. It caches every cacheable response on disk (pingora-cache +
 durable-cache) and rewrites responses so the browser itself caches nothing.
 
 API names below were checked against the sources of `pingora-* 0.9.0` and
-`durable-cache 0.1.1` (crates.io, 2026-10-22).
+`durable-cache 0.1.1` (crates.io, 2026-10-22). durable-cache is now 0.2.0
+(finding 17).
 
 **Status (2026-10-22): phases 0–4 are implemented**, and so is most of
 phase 5 (see [README.md](README.md) for usage). The implementation differs
@@ -25,7 +26,9 @@ Added since, on request:
 - the status page shows the eviction manager's figures (§5.9);
 - `--no-ads` removes YouTube's ads (§5.12, 2026-11-06);
 - the status page shows histograms of the cache's contents (§5.9,
-  2026-11-07).
+  2026-11-07);
+- durable-cache 0.2.0, which serves cached hits from the page cache
+  (finding 17, 2026-11-18).
 
 Running as a per-user service on Debian (§12): the systemd user unit, the
 README's install steps, and a Unix socket that Firefox uses as a SOCKS5
@@ -189,6 +192,29 @@ intercepted HTTPS go through the same cache logic.
     forgets an idle connection after 4 to 6.5 minutes. Firefox avoids
     this on its own: it pings an HTTP/2 connection idle for over 58 s
     before trusting it, and it reaches Cloudflare over HTTP/3.
+17. **durable-cache 0.2.0 (2026-11-18) keeps the record format and serves
+    hits from the page cache on the worker.** The format is still revision
+    1; its specification is now SDS-LAYOUT.OBJECTFILE-02. A cache written
+    by 0.1.1 is served as is, and `cache_stats/record.rs` still reads it.
+    The API the proxy uses is unchanged; `FsCacheConfig` gains three
+    options, on by default on Linux, and `FsCache::new` fails where they
+    cannot work:
+    - **page-cache reads:** `openat2` with `RESOLVE_CACHED` and `preadv2`
+      with `RWF_NOWAIT` serve a cached hit on the worker. tmpfs and
+      overlayfs lack `RWF_NOWAIT` (Linux 6.12), and Debian 13 mounts `/tmp`
+      as a tmpfs. The proxy keeps them on, so there it refuses to start,
+      and its error names `--no-page-cache-reads`, which switches them off:
+      every hit then goes through the blocking pool. Falling back to that
+      on its own would hide the slower path, and would retry after any
+      failure, not only this one.
+    - **`O_NOATIME`:** the process must own the cache root. The proxy
+      creates its cache directory itself.
+    - **durability:** `Strict` (the default) synchronises each store
+      before publishing it. `NoStoreSync` skips that; after a host crash,
+      ext4 in its default `data=ordered` mode leaves such a record short,
+      which is a miss. The proxy keeps `Strict`. `FsCache::flush` matters
+      only with the discard after a host restart, which the proxy does not
+      turn on; `hotupgrade::install` calls it anyway.
 
 ---
 
@@ -197,7 +223,7 @@ intercepted HTTPS go through the same cache logic.
 ```toml
 [dependencies]
 pingora       = { version = "0.9", features = ["proxy", "cache", "openssl"] }
-durable-cache = "0.1"
+durable-cache = "0.2"
 async-trait   = "0.1"
 tokio         = { version = "1", features = ["net", "io-util", "rt", "time", "sync", "fs"] }
 http          = "1"
@@ -507,7 +533,9 @@ These answer origin-form requests to the proxy itself, and the magic host
 ```rust
 let mut server = Server::new_with_opt_and_conf(opt, conf /* threads = num_cpus */);
 server.bootstrap();
-let cache: &'static FsCache = Box::leak(Box::new(FsCache::new(FsCacheConfig::new(&cfg.cache_dir, None))?));
+// Page-cache reads unless --no-page-cache-reads; tmpfs lacks them (finding 17).
+let cache_config = FsCacheConfig::new(&cfg.cache_dir, None).with_page_cache_reads(!cfg.no_page_cache_reads);
+let cache: &'static FsCache = Box::leak(Box::new(open_cache(cache_config)?));
 let lru:   &'static Manager = Box::leak(Box::new(Manager::new(cfg.cache_size)));
 let lock = Box::leak(CacheLock::new_boxed(Duration::from_secs(10)));
 hotupgrade::install(&mut server, cache, lru, None);          // recovery + read-only hand-over
@@ -640,7 +668,10 @@ Each phase ends with a working build and tests.
     signed by a *test* origin CA, which the proxy trusts through a hidden
     `--upstream-ca` option.
   - The proxy runs as the built binary (`CARGO_BIN_EXE_local-proxy`) with a
-    temporary cache directory and CA directory.
+    temporary cache directory and CA directory. The cache's is under
+    `target/tmp` (`CARGO_TARGET_TMPDIR`), not in `/tmp`, which may be a
+    tmpfs: so the tests serve hits from the page cache, as in use
+    (finding 17).
   - Client: reqwest with `Proxy::all` and the proxy's CA as root.
   - Checks:
     - miss, then hit, with an origin hit counter
@@ -676,6 +707,9 @@ Each phase ends with a working build and tests.
       nothing more on them. Once they have been idle past the (shortened)
       timeout, the next request goes on a new connection. Without the
       timeout it hangs (finding 16).
+    - A cache on a tmpfs (`/dev/shm`): the proxy refuses to start, and its
+      error names `--no-page-cache-reads`; with that flag, it serves a hit
+      (finding 17).
     - `--no-ads`: the origin also stands in for `www.youtube.com` (a hidden
       `--resolve` option points the proxy at it). Its watch page and player
       response come back without their ads, fetched without
@@ -746,7 +780,7 @@ Agreed on 2026-10-22.
 | D6 | True transparent mode (iptables REDIRECT, no browser setup) | **Out of scope** (no objection raised). The design allows a second listener later (SO_ORIGINAL_DST + SNI → same `HttpProxy`). |
 | D7 | YouTube ads (`--no-ads`, asked for on 2026-11-06): block hosts, or edit responses | **Edit YouTube's JSON** (§5.12). Video ads stream from the same servers as the videos, so blocking hosts cannot remove them. |
 | D8 | Per-user service: TCP port or Unix socket (2026-11-06) | **Unix socket, as SOCKS5**, and no TCP port by default: only Firefox is used, it can only use a socket as a SOCKS proxy, and a socket is private to its user (§12.3). `--listen` adds TCP for Chromium. |
-| D9 | Histograms of the cache (2026-11-07): an API in durable-cache, or read its records | **Read the records**, in `cache_stats/record.rs`. durable-cache 0.1 has no API for this. Its record format is fixed by its specification, and the unit tests write their records through durable-cache itself, so a format change fails them. A statistics API in durable-cache would remove this coupling. |
+| D9 | Histograms of the cache (2026-11-07): an API in durable-cache, or read its records | **Read the records**, in `cache_stats/record.rs`. durable-cache (0.1, and still 0.2) has no API for this. Its record format is fixed by its specification, and the unit tests write their records through durable-cache itself, so a format change fails them. A statistics API in durable-cache would remove this coupling. |
 
 ---
 
@@ -754,8 +788,8 @@ Agreed on 2026-10-22.
 
 - Clients that pin certificates, or non-browser apps using the proxy, break
   under interception. The bypass list handles them.
-- durable-cache 0.1 is new and not yet used in production, and it is tied
-  to pingora 0.9.x. Keep the cache directory disposable.
+- durable-cache is new (0.2) and not yet used in production, and it is
+  tied to pingora 0.9.x. Keep the cache directory disposable.
 - Range requests on a miss are not stored. Large media is fetched in full
   only when the browser asks for the whole file. Large objects are limited
   by `--max-object-size`.

@@ -17,8 +17,12 @@ use super::*;
 
 const HEADROOM: u32 = 512;
 
+/// A cache under `root`. The tests' directories may be on a tmpfs, which
+/// cannot serve hits from the page cache; these tests only store and
+/// revalidate.
 fn cache(root: &Path) -> &'static FsCache {
-    let cache = FsCache::new(FsCacheConfig::new(root, Some(HEADROOM))).unwrap();
+    let config = FsCacheConfig::new(root, Some(HEADROOM)).with_page_cache_reads(false);
+    let cache = FsCache::new(config).unwrap();
     Box::leak(Box::new(cache))
 }
 

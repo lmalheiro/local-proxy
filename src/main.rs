@@ -134,9 +134,10 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     // pingora's `Storage` methods take `&'static self`: the cache, its
     // eviction manager and its lock live as long as the process.
     let cache_config = FsCacheConfig::new(&args.cache_dir, None);
+    #[cfg(target_os = "linux")]
+    let cache_config = cache_config.with_page_cache_reads(!args.no_page_cache_reads);
     let scanner = cache_stats::Scanner::new(args.cache_dir.clone(), cache_config.meta_headroom());
-    let cache = FsCache::new(cache_config)
-        .map_err(|e| anyhow::anyhow!("cannot open the cache directory: {e}"))?;
+    let cache = open_cache(cache_config)?;
     let cache: &'static FsCache = Box::leak(Box::new(cache));
     let eviction: &'static Manager = Box::leak(Box::new(Manager::new(args.cache_size)));
     let lock: &'static CacheLock = Box::leak(CacheLock::new_boxed(CACHE_LOCK_TIMEOUT));
@@ -211,6 +212,26 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         args.cache_dir.display()
     );
     server.run_forever()
+}
+
+/// Open the cache. Unless switched off, durable-cache reads a hit straight
+/// from the page cache when it is there, with reads that fail rather than
+/// wait for the device. Where the kernel or the file system lacks them, as
+/// tmpfs and overlayfs do, it refuses to start; the error then names the
+/// flag that switches them off.
+fn open_cache(config: FsCacheConfig) -> anyhow::Result<FsCache> {
+    FsCache::new(config).map_err(|e| {
+        let unsupported = e
+            .root_cause()
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::Unsupported);
+        let hint = if unsupported {
+            ". --no-page-cache-reads switches those reads off"
+        } else {
+            ""
+        };
+        anyhow::anyhow!("cannot open the cache directory: {e}{hint}")
+    })
 }
 
 /// Make the socket's directory (private to this user) and check the path:

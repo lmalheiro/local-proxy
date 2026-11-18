@@ -583,9 +583,9 @@ dependencies = [
 
 [[package]]
 name = "durable-cache"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c02e0988b35adf9908b76874e04253f0faf21bbd6e1c5335f08382808e8d7d2a"
+checksum = "d3a3e49823416ef7d8261c940d410eb642579ea08eec97c64bb14afe55e62be6"
 dependencies = [
  "async-trait",
  "blake2",
@@ -597,6 +597,7 @@ dependencies = [
  "pingora-cache",
  "pingora-core",
  "pingora-error",
+ "rustix",
  "thiserror 1.0.69",
  "tokio",
  "zerocopy",
@@ -2127,9 +2128,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.5"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.13.2",
  "errno",

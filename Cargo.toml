@@ -12,7 +12,7 @@ publish = false
 # backend because it is the one with a certificate callback, which the
 # interception of HTTPS needs (PLAN.md §3, finding 6).
 pingora = { version = "0.9", features = ["proxy", "cache", "openssl"] }
-durable-cache = "0.1"
+durable-cache = "0.2"
 # The same openssl crate pingora links; used directly for the parts pingora
 # does not re-export (asn1, bn, ec), to mint certificates.
 openssl = "0.10"

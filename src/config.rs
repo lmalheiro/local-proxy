@@ -75,6 +75,13 @@ pub struct RunArgs {
     #[arg(long, default_value = "512M", value_parser = parse_size)]
     pub max_object_size: usize,
 
+    /// Read every cache hit on a thread pool. By default a hit is read
+    /// straight from the page cache when it is there, with reads that tmpfs
+    /// and overlayfs lack: with the cache directory on one of those, the
+    /// proxy refuses to start unless given this flag.
+    #[arg(long)]
+    pub no_page_cache_reads: bool,
+
     /// Where the CA certificate and key are kept.
     #[arg(long, default_value_os_t = default_ca_dir())]
     pub ca_dir: PathBuf,

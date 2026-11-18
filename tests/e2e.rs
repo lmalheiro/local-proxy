@@ -719,6 +719,59 @@ async fn the_socket_alone() {
     );
 }
 
+/// durable-cache reads hits straight from the page cache by default, with
+/// reads that tmpfs lacks: with its cache there, the proxy refuses to start,
+/// and its error names the flag that switches those reads off. With that
+/// flag, it serves hits from tokio's blocking pool.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cache_on_tmpfs() {
+    let shm = std::path::Path::new("/dev/shm");
+    let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    if !mounts
+        .lines()
+        .any(|line| line.starts_with("tmpfs /dev/shm tmpfs "))
+    {
+        eprintln!("/dev/shm is not a tmpfs here: nothing to check");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::Builder::new()
+        .prefix("cache")
+        .tempdir_in(shm)
+        .unwrap();
+    // On the socket alone: a proxy that starts after all takes no port.
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_local-proxy"))
+        .arg("--socket")
+        .arg(dir.path().join("proxy.sock"))
+        .arg("--cache-dir")
+        .arg(cache.path())
+        .arg("--ca-dir")
+        .arg(dir.path().join("ca"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(20), child.wait_with_output())
+        .await
+        .expect("the proxy started with its cache on a tmpfs: does tmpfs read without waiting now?")
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("RWF_NOWAIT") && stderr.contains("--no-page-cache-reads switches"),
+        "{stderr}"
+    );
+
+    let origin = Origin::start().await;
+    let proxy = Proxy::start_with_cache_in(&origin, shm, &["--no-page-cache-reads"]).await;
+    let client = proxy.client();
+    let url = origin.http_url("/max-age");
+    assert_eq!(get(&client, &url, &[]).await.cache(), "miss");
+    assert_eq!(get(&client, &url, &[]).await.cache(), "hit");
+}
+
 /// pingora removes whatever is at the socket's path before it binds: the
 /// proxy refuses a path that holds anything but a socket.
 #[test]

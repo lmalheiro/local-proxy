@@ -1,6 +1,6 @@
 //! durable-cache's records, as the scan reads them: where they are, and
 //! what their header and metadata say. Everything here depends on its
-//! record format, revision 1 (its SDS-LAYOUT.OBJECTFILE-01, PLAN.md D9). A
+//! record format, revision 1 (its SDS-LAYOUT.OBJECTFILE-02, PLAN.md D9). A
 //! record of any other revision counts as unreadable. The tests write their
 //! records through durable-cache itself, so a format change makes them fail.
 

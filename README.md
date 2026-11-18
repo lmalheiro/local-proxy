@@ -49,7 +49,10 @@ How it works, and why, is in [PLAN.md](PLAN.md).
 ## Requirements
 
 - Linux (durable-cache relies on Linux file APIs) and a local file system for
-  the cache directory.
+  the cache directory. On ext4, XFS or btrfs, cache hits are read straight
+  from the page cache. tmpfs and overlayfs lack the reads that need: with
+  the cache on one of those, the proxy refuses to start unless given
+  `--no-page-cache-reads`, and then every hit goes through a thread pool.
 - Rust 1.88 or newer, a C compiler, `make`, `cmake` and `perl`. OpenSSL,
   zlib-ng and zstd are built from source as part of the build. On Debian,
   see "Installing as a user service" below.
@@ -76,6 +79,7 @@ Common options (`--help` lists them all):
 | `--cache-dir DIR` | `~/.cache/local-proxy` | The cache. |
 | `--cache-size SIZE` | `10G` | Beyond this, the least recently used objects are evicted. |
 | `--max-object-size SIZE` | `512M` | Larger responses are passed through, not stored. |
+| `--no-page-cache-reads` | off | Read every cache hit on a thread pool, not straight from the page cache. Needed on tmpfs and overlayfs (see "Requirements"). |
 | `--private-cache` | off | Also store `private` responses and responses to authenticated requests (see below). |
 | `--bypass HOSTS` | none | Hosts never intercepted, e.g. `--bypass '*.mybank.example,pinned.example'`. |
 | `--intercept-ports PORTS` | every port | Only intercept tunnels to these ports. |
@@ -344,4 +348,6 @@ and a local origin, over both HTTP and HTTPS. They check the following:
   idle
 - connections to origins that die silently while idle: the next request
   goes on a new connection instead of hanging
+- a cache on a tmpfs: the proxy refuses it unless given
+  `--no-page-cache-reads`, and then serves its hits through the thread pool
 - the status page: the eviction manager's figures, and the histograms

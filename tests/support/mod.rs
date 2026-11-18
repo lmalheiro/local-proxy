@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -482,6 +482,8 @@ pub struct Proxy {
     origin_ca: Option<PathBuf>,
     listen: Listen,
     _tmp: Option<TempDir>,
+    /// The cache, in a directory of its own (see [`Proxy::start_with_cache_in`]).
+    cache: TempDir,
 }
 
 impl Proxy {
@@ -501,8 +503,30 @@ impl Proxy {
         Self::start_trusting(None, args, listen).await
     }
 
+    /// Like [`Proxy::start`], with the cache in a directory under `parent`.
+    /// The others keep theirs under the target directory, not in the
+    /// system's temporary directory, which may be a tmpfs: there the cache
+    /// cannot serve hits from the page cache, as it does in use.
+    pub async fn start_with_cache_in(origin: &Origin, parent: &Path, args: &[&str]) -> Proxy {
+        Self::start_in(Some(origin.ca_file.clone()), args, Listen::Tcp, parent).await
+    }
+
     async fn start_trusting(origin_ca: Option<PathBuf>, args: &[&str], listen: Listen) -> Proxy {
+        let parent = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        Self::start_in(origin_ca, args, listen, parent).await
+    }
+
+    async fn start_in(
+        origin_ca: Option<PathBuf>,
+        args: &[&str],
+        listen: Listen,
+        cache_parent: &Path,
+    ) -> Proxy {
         let tmp = tempfile::tempdir().unwrap();
+        let cache = tempfile::Builder::new()
+            .prefix("cache")
+            .tempdir_in(cache_parent)
+            .unwrap();
         let mut proxy = Proxy {
             child: None,
             port: 0,
@@ -511,6 +535,7 @@ impl Proxy {
             origin_ca,
             listen,
             _tmp: Some(tmp),
+            cache,
         };
         proxy.spawn().await;
         proxy
@@ -574,7 +599,7 @@ impl Proxy {
         }
         command
             .arg("--cache-dir")
-            .arg(self.dir.join("cache"))
+            .arg(self.cache.path())
             .arg("--ca-dir")
             .arg(self.dir.join("ca"));
         if let Some(ca) = &self.origin_ca {
