@@ -670,6 +670,33 @@ async fn socks_over_the_unix_socket() {
     assert!(reply.starts_with("HTTP/1.1 421"), "{reply}");
 }
 
+/// Under the user unit's sandboxing, run by systemd, the proxy starts and
+/// serves hits. Its seccomp filters can refuse a call the proxy makes:
+/// `RestrictSUIDSGID=` refused the `openat2` that reads hits (finding 18).
+#[tokio::test(flavor = "multi_thread")]
+async fn under_the_user_units_sandboxing() {
+    let origin = Origin::start().await;
+    let Some(proxy) = Proxy::start_sandboxed(&origin, &[]).await else {
+        eprintln!("no systemd user manager here: nothing to check");
+        return;
+    };
+    let http = format!(
+        "GET /max-age HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+        origin.http_port
+    );
+    let mut tunnel = proxy.tunnel("localhost", origin.http_port).await;
+    for expected in ["miss", "hit"] {
+        let reply = exchange(&mut tunnel, &http).await;
+        assert!(
+            reply
+                .to_ascii_lowercase()
+                .contains(&format!("x-cache-status: {expected}")),
+            "{reply}\n{}",
+            proxy.log()
+        );
+    }
+}
+
 /// With only the socket, as the user service runs: no TCP listener, the
 /// status page through the socket, and no PAC file.
 #[tokio::test(flavor = "multi_thread")]

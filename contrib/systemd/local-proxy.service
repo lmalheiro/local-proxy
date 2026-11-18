@@ -30,12 +30,14 @@ KillSignal=SIGINT
 Restart=on-failure
 RestartSec=2
 
-# Sandboxing that works in a user service.
+# Sandboxing that works in a user service. RestrictSUIDSGID= is left out:
+# systemd's filter for it refuses openat2 altogether, and the proxy reads
+# cache hits with openat2. In a user service it would only stop the proxy
+# from making files set-user-ID to you.
 NoNewPrivileges=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictRealtime=yes
-RestrictSUIDSGID=yes
 SystemCallArchitectures=native
 
 [Install]

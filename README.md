@@ -350,4 +350,6 @@ and a local origin, over both HTTP and HTTPS. They check the following:
   goes on a new connection instead of hanging
 - a cache on a tmpfs: the proxy refuses it unless given
   `--no-page-cache-reads`, and then serves its hits through the thread pool
+- the user service's sandboxing: systemd runs the proxy as a transient
+  unit with the unit file's settings
 - the status page: the eviction manager's figures, and the histograms

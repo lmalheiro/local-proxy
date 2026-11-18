@@ -215,6 +215,18 @@ intercepted HTTPS go through the same cache logic.
       which is a miss. The proxy keeps `Strict`. `FsCache::flush` matters
       only with the discard after a host restart, which the proxy does not
       turn on; `hotupgrade::install` calls it anyway.
+18. **systemd's `RestrictSUIDSGID=` refuses `openat2` (2026-11-18).** The
+    user service failed at every start after the update to durable-cache
+    0.2.0: "openat2 with RESOLVE_CACHED: Function not implemented (os
+    error 38)", on ext4. The setting's seccomp filter can check the mode
+    that `open` and `openat` take, but not the one inside `openat2`'s
+    `struct open_how`, so it makes every `openat2` fail with `ENOSYS`.
+    Each of the unit's other settings, tried alone in a transient unit,
+    leaves `openat2` working. The unit drops `RestrictSUIDSGID=`: in a user
+    service it only kept the proxy from making files set-user-ID to its
+    own user. The tests had run the proxy outside systemd. One now runs it
+    as a transient user unit with the unit's sandboxing, and fails with
+    the setting back.
 
 ---
 
@@ -710,6 +722,10 @@ Each phase ends with a working build and tests.
     - A cache on a tmpfs (`/dev/shm`): the proxy refuses to start, and its
       error names `--no-page-cache-reads`; with that flag, it serves a hit
       (finding 17).
+    - The user unit's sandboxing: where a systemd user manager answers,
+      the proxy runs as a transient unit (`systemd-run --user`) with the
+      settings under "# Sandboxing" in the unit, and serves a miss, then a
+      hit, through its socket (finding 18).
     - `--no-ads`: the origin also stands in for `www.youtube.com` (a hidden
       `--resolve` option points the proxy at it). Its watch page and player
       response come back without their ads, fetched without
@@ -851,8 +867,10 @@ Checked on this machine (Debian 13, systemd 257) on 2026-11-06.
    OpenSSL is vendored, so `libssl-dev` is not needed.
 5. **Sandboxing.** The user unit can use the seccomp-based options
    (`NoNewPrivileges`, `MemoryDenyWriteExecute`, `SystemCallArchitectures`
-   and so on); the proxy runs under them. The mount-namespace options
-   (`ProtectSystem`, `PrivateTmp`) are left out, for two reasons:
+   and so on); the proxy runs under them. `RestrictSUIDSGID` is left out:
+   it refuses `openat2`, which the proxy reads hits with (finding 18). A
+   test runs the proxy under the unit's own settings. The mount-namespace
+   options (`ProtectSystem`, `PrivateTmp`) are left out, for two reasons:
    - in a user manager they need user namespaces;
    - they would have to list the cache and CA directories, which the
      options can move.
@@ -891,7 +909,8 @@ Checked on this machine (Debian 13, systemd 257) on 2026-11-06.
   - `ExecStart=%h/.local/bin/local-proxy $LOCAL_PROXY_OPTIONS`, with the
     options from `~/.config/local-proxy/options.env`;
   - `KillSignal=SIGINT` and `Restart=on-failure`;
-  - the seccomp-based sandboxing.
+  - the seccomp-based sandboxing, without `RestrictSUIDSGID` (finding
+    18).
 - README, "Installing as a user service (Debian)":
   - install the build tools and rustup;
   - `git clone`, then `cargo install --locked --path . --root ~/.local`;
