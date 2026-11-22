@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::Parser;
-use durable_cache::{FsCache, FsCacheConfig, hotupgrade};
+use durable_cache::{Durability, FsCache, FsCacheConfig, hotupgrade};
 use pingora::cache::eviction::simple_lru::Manager;
 use pingora::cache::lock::CacheLock;
 use pingora::protocols::tls::CaType;
@@ -131,12 +131,37 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     };
     server.bootstrap();
 
-    // pingora's `Storage` methods take `&'static self`: the cache, its
-    // eviction manager and its lock live as long as the process.
-    let cache_config = FsCacheConfig::new(&args.cache_dir, None);
+    // Stores are left to the kernel to write back unless --sync-stores
+    // says otherwise. A fill then never waits for an fdatasync, and opens,
+    // writes and publishes its record on the worker, in one of
+    // durable-cache's three inline write slots, rather than on the
+    // blocking pool. It uses at most the workers less one, so all three
+    // need four threads or more. The discard after a host restart stays
+    // off (finding 19).
+    let durability = if args.sync_stores {
+        Durability::Strict
+    } else {
+        Durability::NoStoreSync
+    };
+    let cache_config = FsCacheConfig::new(&args.cache_dir, None).with_durability(durability);
     #[cfg(target_os = "linux")]
     let cache_config = cache_config.with_page_cache_reads(!args.no_page_cache_reads);
+    // Where durable-cache has its io_uring ring: its build script's
+    // `cfg(io_uring)`.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "powerpc64"
+        )
+    ))]
+    let cache_config = cache_config.with_io_uring(!args.no_io_uring);
     let scanner = cache_stats::Scanner::new(args.cache_dir.clone(), cache_config.meta_headroom());
+    // pingora's `Storage` methods take `&'static self`: the cache, its
+    // eviction manager and its lock live as long as the process.
     let cache = open_cache(cache_config)?;
     let cache: &'static FsCache = Box::leak(Box::new(cache));
     let eviction: &'static Manager = Box::leak(Box::new(Manager::new(args.cache_size)));
@@ -216,21 +241,24 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
 
 /// Open the cache. Unless switched off, durable-cache reads a hit straight
 /// from the page cache when it is there, with reads that fail rather than
-/// wait for the device. Where the kernel or the file system lacks them, as
-/// tmpfs and overlayfs do, it refuses to start; the error then names the
-/// flag that switches them off.
+/// wait for the device, and writes stored bodies through io_uring. Where
+/// either is missing, it refuses to start; the error then names the flag
+/// that switches it off. tmpfs and overlayfs lack the reads; Docker's
+/// default seccomp profile and `kernel.io_uring_disabled` forbid io_uring.
 fn open_cache(config: FsCacheConfig) -> anyhow::Result<FsCache> {
     FsCache::new(config).map_err(|e| {
-        let unsupported = e
-            .root_cause()
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == std::io::ErrorKind::Unsupported);
-        let hint = if unsupported {
+        // durable-cache's error names the `FsCacheConfig` option that asked
+        // for what failed. An old kernel's io_uring and tmpfs's reads both
+        // fail as `Unsupported`, so the kind cannot tell them apart.
+        let message = e.to_string();
+        let hint = if message.contains("with_page_cache_reads") {
             ". --no-page-cache-reads switches those reads off"
+        } else if message.contains("with_io_uring") {
+            ". --no-io-uring switches io_uring off"
         } else {
             ""
         };
-        anyhow::anyhow!("cannot open the cache directory: {e}{hint}")
+        anyhow::anyhow!("cannot open the cache directory: {message}{hint}")
     })
 }
 

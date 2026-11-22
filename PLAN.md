@@ -5,8 +5,8 @@ configured to use. It caches every cacheable response on disk (pingora-cache +
 durable-cache) and rewrites responses so the browser itself caches nothing.
 
 API names below were checked against the sources of `pingora-* 0.9.0` and
-`durable-cache 0.1.1` (crates.io, 2026-10-22). durable-cache is now 0.2.0
-(finding 17).
+`durable-cache 0.1.1` (crates.io, 2026-10-22). durable-cache is now 0.3.0
+(findings 17 and 19).
 
 **Status (2026-10-22): phases 0–4 are implemented**, and so is most of
 phase 5 (see [README.md](README.md) for usage). The implementation differs
@@ -28,7 +28,10 @@ Added since, on request:
 - the status page shows histograms of the cache's contents (§5.9,
   2026-11-07);
 - durable-cache 0.2.0, which serves cached hits from the page cache
-  (finding 17, 2026-11-18).
+  (finding 17, 2026-11-18);
+- durable-cache 0.3.0, which writes stores through io_uring, with stores
+  left to the kernel to write back and run on the workers (finding 19,
+  2026-11-22).
 
 Running as a per-user service on Debian (§12): the systemd user unit, the
 README's install steps, and a Unix socket that Firefox uses as a SOCKS5
@@ -212,7 +215,8 @@ intercepted HTTPS go through the same cache logic.
     - **durability:** `Strict` (the default) synchronises each store
       before publishing it. `NoStoreSync` skips that; after a host crash,
       ext4 in its default `data=ordered` mode leaves such a record short,
-      which is a miss. The proxy keeps `Strict`. `FsCache::flush` matters
+      which is a miss. The proxy kept `Strict` until 0.3.0 (finding 19).
+      `FsCache::flush` matters
       only with the discard after a host restart, which the proxy does not
       turn on; `hotupgrade::install` calls it anyway.
 18. **systemd's `RestrictSUIDSGID=` refuses `openat2` (2026-11-18).** The
@@ -227,6 +231,68 @@ intercepted HTTPS go through the same cache logic.
     own user. The tests had run the proxy outside systemd. One now runs it
     as a transient user unit with the unit's sandboxing, and fails with
     the setting back.
+19. **durable-cache 0.3.0 (2026-11-22) writes stores through io_uring and
+    runs unsynchronised stores on the workers.** The record format is
+    unchanged (revision 1, 44-byte header), so the cache stays warm and
+    `cache_stats/record.rs` still reads it. Asked for on 2026-11-22: use the
+    new options to make the cache as fast as possible.
+    - **tokio 1.53.3 at least:** durable-cache calls `AsyncFd::register`,
+      added in tokio 1.53.3, but asks only for tokio 1. With the 1.53.1 the
+      lock file held, it did not build. `Cargo.toml` now asks for
+      `>=1.53.3, <1.54`.
+    - **io_uring** (`with_io_uring`, on by default): the chunks of a body
+      that end past its first 64 KiB go to the kernel through a ring,
+      without a handoff to the blocking pool, so hits keep their latency
+      during a burst of large stores. `FsCache::new` fails where the
+      process may not use io_uring: Docker's default seccomp profile
+      (Docker 25 on), `kernel.io_uring_disabled`. As with the page-cache
+      reads, the proxy keeps it on and refuses to start there, and its
+      error names `--no-io-uring`. Both durable-cache errors are
+      `InternalError`s, and an old kernel's io_uring and tmpfs's reads
+      both fail as `Unsupported`, so the hint follows the option the error
+      names (`with_io_uring`, `with_page_cache_reads`), not the error's
+      kind. The setting exists only under durable-cache's `cfg(io_uring)`
+      (Linux on x86-64, AArch64, RISC-V, LoongArch, POWER), which
+      `main.rs` spells out. The user unit's sandboxing leaves io_uring
+      working: the sandboxed test stores a 1 MiB body.
+    - **durability: `NoStoreSync`**, unless `--sync-stores`. The inline
+      write slots (`with_inline_write_slots`, 3 by default) apply only to
+      unsynchronised stores. In them, a store's opening, writes and
+      publication run on the worker, without handoffs, and no fill waits
+      for an `fdatasync`. strace counts for one 1 MiB fill: 2 `pwrite`s
+      (the header and the first 64 KiB), 17 `io_uring_enter`, 1 `rename`,
+      and no `fdatasync`. `--sync-stores` adds the `fdatasync`, and
+      `--no-io-uring` makes it 19 `pwrite`s. A crash of the proxy loses
+      nothing, as the kernel holds the data. A host crash loses the stores
+      not yet written back: on ext4 `data=ordered` (this machine's
+      `/home`), XFS and btrfs they come back short, which is a miss. On a
+      file system that may record a file's length before its data, a hit
+      could serve a zero-filled body, so the README sends those to
+      `--sync-stores`. The cache is disposable (§11), and losing a few
+      seconds of stores to a power cut costs only refetches.
+    - **Inline slots: durable-cache's default of 3.** It uses at most the
+      runtime's workers less one, so none with 1 thread, one with 2 (the
+      tests' configuration; it logs the cut once), and all three from 4.
+      More slots would let more workers stall at once when the kernel
+      throttles writers, which it does for up to 200 ms once the host's
+      dirty data passes its limit, and every task on a stalled worker
+      waits.
+    - **The discard after a host restart stays off.** It makes
+      `NoStoreSync` safe on any file system, at the cost of the whole cache
+      after a host restart that was not preceded by `FsCache::flush`.
+      `hotupgrade::install` flushes at `ShutdownRuntimes`, but the user
+      unit stops the proxy with SIGINT, pingora's quick shutdown, which
+      gives the runtimes no time: the flush rarely completes, and nearly
+      every reboot would empty the cache. It would also keep each store's
+      publication on the blocking pool.
+    - **Threads.** pingora gives each service its own runtime with
+      `ServerConf::threads` workers. The proxy sets it to `--threads`, or
+      to `available_parallelism()` (8 here), unless `-c` gives a
+      configuration file, whose `threads` then applies (pingora's default
+      is 1). durable-cache's two background services, the upgrade watcher
+      and Eviction Recovery, ask for one worker each, and pingora's main
+      loop has one more. The blocking pool keeps tokio's 512 threads at
+      most (`max_blocking_threads` unset).
 
 ---
 
@@ -235,7 +301,7 @@ intercepted HTTPS go through the same cache logic.
 ```toml
 [dependencies]
 pingora       = { version = "0.9", features = ["proxy", "cache", "openssl"] }
-durable-cache = "0.2"
+durable-cache = "0.3"
 async-trait   = "0.1"
 tokio         = { version = "1", features = ["net", "io-util", "rt", "time", "sync", "fs"] }
 http          = "1"
@@ -546,7 +612,11 @@ These answer origin-form requests to the proxy itself, and the magic host
 let mut server = Server::new_with_opt_and_conf(opt, conf /* threads = num_cpus */);
 server.bootstrap();
 // Page-cache reads unless --no-page-cache-reads; tmpfs lacks them (finding 17).
-let cache_config = FsCacheConfig::new(&cfg.cache_dir, None).with_page_cache_reads(!cfg.no_page_cache_reads);
+// Unsynchronised stores unless --sync-stores, and io_uring unless --no-io-uring (finding 19).
+let cache_config = FsCacheConfig::new(&cfg.cache_dir, None)
+    .with_durability(if cfg.sync_stores { Durability::Strict } else { Durability::NoStoreSync })
+    .with_page_cache_reads(!cfg.no_page_cache_reads)
+    .with_io_uring(!cfg.no_io_uring);
 let cache: &'static FsCache = Box::leak(Box::new(open_cache(cache_config)?));
 let lru:   &'static Manager = Box::leak(Box::new(Manager::new(cfg.cache_size)));
 let lock = Box::leak(CacheLock::new_boxed(Duration::from_secs(10)));
@@ -722,10 +792,19 @@ Each phase ends with a working build and tests.
     - A cache on a tmpfs (`/dev/shm`): the proxy refuses to start, and its
       error names `--no-page-cache-reads`; with that flag, it serves a hit
       (finding 17).
+    - A 1 MiB body (`/large`), whose every 16-byte line names its offset,
+      stored by default, with `--sync-stores` and with `--no-io-uring`:
+      miss, hit, and a hit after a crash, each with the whole body
+      (finding 19).
+    - io_uring forbidden (a transient unit with
+      `SystemCallFilter=~io_uring_setup …` and `EPERM`): the proxy refuses
+      to start, and its error names `--no-io-uring`; with that flag, it
+      stores and serves `/max-age` and `/large` (finding 19).
     - The user unit's sandboxing: where a systemd user manager answers,
       the proxy runs as a transient unit (`systemd-run --user`) with the
       settings under "# Sandboxing" in the unit, and serves a miss, then a
-      hit, through its socket (finding 18).
+      hit, through its socket, of a small body and of a 1 MiB one, which
+      goes through io_uring (findings 18 and 19).
     - `--no-ads`: the origin also stands in for `www.youtube.com` (a hidden
       `--resolve` option points the proxy at it). Its watch page and player
       response come back without their ads, fetched without
@@ -796,7 +875,7 @@ Agreed on 2026-10-22.
 | D6 | True transparent mode (iptables REDIRECT, no browser setup) | **Out of scope** (no objection raised). The design allows a second listener later (SO_ORIGINAL_DST + SNI → same `HttpProxy`). |
 | D7 | YouTube ads (`--no-ads`, asked for on 2026-11-06): block hosts, or edit responses | **Edit YouTube's JSON** (§5.12). Video ads stream from the same servers as the videos, so blocking hosts cannot remove them. |
 | D8 | Per-user service: TCP port or Unix socket (2026-11-06) | **Unix socket, as SOCKS5**, and no TCP port by default: only Firefox is used, it can only use a socket as a SOCKS proxy, and a socket is private to its user (§12.3). `--listen` adds TCP for Chromium. |
-| D9 | Histograms of the cache (2026-11-07): an API in durable-cache, or read its records | **Read the records**, in `cache_stats/record.rs`. durable-cache (0.1, and still 0.2) has no API for this. Its record format is fixed by its specification, and the unit tests write their records through durable-cache itself, so a format change fails them. A statistics API in durable-cache would remove this coupling. |
+| D9 | Histograms of the cache (2026-11-07): an API in durable-cache, or read its records | **Read the records**, in `cache_stats/record.rs`. durable-cache (0.1 to 0.3) has no API for this. Its record format is fixed by its specification, and the unit tests write their records through durable-cache itself, so a format change fails them. A statistics API in durable-cache would remove this coupling. |
 
 ---
 
@@ -804,7 +883,7 @@ Agreed on 2026-10-22.
 
 - Clients that pin certificates, or non-browser apps using the proxy, break
   under interception. The bypass list handles them.
-- durable-cache is new (0.2) and not yet used in production, and it is
+- durable-cache is new (0.3) and not yet used in production, and it is
   tied to pingora 0.9.x. Keep the cache directory disposable.
 - Range requests on a miss are not stored. Large media is fetched in full
   only when the browser asks for the whole file. Large objects are limited
@@ -839,7 +918,9 @@ the build tools.
 - **Loopback.** By default it only accepts connections from the machine
   itself.
 - **Crash-safe cache.** durable-cache recovers the cache after a hard stop
-  or a crash. Only responses that were in flight are lost.
+  or a crash. Only responses that were in flight are lost; a crash of the
+  machine also loses the stores the kernel had not written back yet
+  (finding 19).
 
 ### 12.2 Findings
 

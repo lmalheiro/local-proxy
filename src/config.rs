@@ -82,6 +82,23 @@ pub struct RunArgs {
     #[arg(long)]
     pub no_page_cache_reads: bool,
 
+    /// Write every stored body on a thread pool. By default the parts of a
+    /// body past its first 64 KiB go to the kernel through io_uring, which
+    /// some sandboxes forbid (Docker's default seccomp profile, the
+    /// `kernel.io_uring_disabled` setting): there the proxy refuses to
+    /// start unless given this flag.
+    #[arg(long)]
+    pub no_io_uring: bool,
+
+    /// Flush each stored response to the disk before it is published
+    /// (fdatasync), so a power loss or a host crash never leaves a stored
+    /// response that differs from the origin's, on any file system. By
+    /// default stores are left to the kernel to write back: much faster to
+    /// fill, and on ext4, XFS and btrfs such a crash only loses the
+    /// latest stores. Use it with the cache on another file system.
+    #[arg(long)]
+    pub sync_stores: bool,
+
     /// Where the CA certificate and key are kept.
     #[arg(long, default_value_os_t = default_ca_dir())]
     pub ca_dir: PathBuf,

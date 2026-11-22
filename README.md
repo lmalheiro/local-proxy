@@ -4,7 +4,8 @@ A local HTTP(S) proxy for your browsers. It keeps a disk cache of everything
 cacheable, and tells the browsers not to cache anything themselves, so the
 proxy is the only cache. Built on [Pingora] 0.9 (`pingora-proxy`,
 `pingora-cache`) with [durable-cache] as the on-disk storage. The cache
-survives restarts and crashes.
+survives restarts and crashes of the proxy. A crash of the whole machine
+loses only the latest stores (see "Requirements").
 
 How it works, and why, is in [PLAN.md](PLAN.md).
 
@@ -53,6 +54,17 @@ How it works, and why, is in [PLAN.md](PLAN.md).
   from the page cache. tmpfs and overlayfs lack the reads that need: with
   the cache on one of those, the proxy refuses to start unless given
   `--no-page-cache-reads`, and then every hit goes through a thread pool.
+- Stored bodies are written through io_uring, past their first 64 KiB.
+  Where io_uring is forbidden (Docker's default seccomp profile since
+  Docker 25, or the `kernel.io_uring_disabled` setting), the proxy refuses
+  to start unless given `--no-io-uring`, and then every write goes through
+  the thread pool.
+- Stores are not flushed to the disk one by one: the kernel writes them
+  back, so a power loss or a crash of the machine loses the last few
+  seconds of them. On ext4 (in its default `data=ordered` mode), XFS and
+  btrfs, those come back as misses. On other file systems, such a crash
+  could leave a stored response zero-filled, which a hit would serve: use
+  `--sync-stores` there.
 - Rust 1.88 or newer, a C compiler, `make`, `cmake` and `perl`. OpenSSL,
   zlib-ng and zstd are built from source as part of the build. On Debian,
   see "Installing as a user service" below.
@@ -80,6 +92,9 @@ Common options (`--help` lists them all):
 | `--cache-size SIZE` | `10G` | Beyond this, the least recently used objects are evicted. |
 | `--max-object-size SIZE` | `512M` | Larger responses are passed through, not stored. |
 | `--no-page-cache-reads` | off | Read every cache hit on a thread pool, not straight from the page cache. Needed on tmpfs and overlayfs (see "Requirements"). |
+| `--no-io-uring` | off | Write every stored body on a thread pool, not through io_uring. Needed where io_uring is forbidden (see "Requirements"). |
+| `--sync-stores` | off | Flush each store to the disk before publishing it. Slower fills; needed for crash safety on file systems other than ext4, XFS and btrfs (see "Requirements"). |
+| `--threads N` | the number of CPUs | Worker threads. Ignored with `-c`, whose file sets `threads` (pingora's default: 1). Stores run on the workers from 2 threads up, and use all three of their slots from 4 up. |
 | `--private-cache` | off | Also store `private` responses and responses to authenticated requests (see below). |
 | `--bypass HOSTS` | none | Hosts never intercepted, e.g. `--bypass '*.mybank.example,pinned.example'`. |
 | `--intercept-ports PORTS` | every port | Only intercept tunnels to these ports. |
@@ -350,6 +365,10 @@ and a local origin, over both HTTP and HTTPS. They check the following:
   goes on a new connection instead of hanging
 - a cache on a tmpfs: the proxy refuses it unless given
   `--no-page-cache-reads`, and then serves its hits through the thread pool
+- a 1 MiB body, stored every way (the default, `--sync-stores`,
+  `--no-io-uring`), comes back whole, from a hit and after a crash
+- io_uring forbidden by a seccomp filter: the proxy refuses to start
+  unless given `--no-io-uring`, and then stores and serves hits
 - the user service's sandboxing: systemd runs the proxy as a transient
   unit with the unit file's settings
 - the status page: the eviction manager's figures, and the histograms

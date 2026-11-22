@@ -673,6 +673,7 @@ async fn socks_over_the_unix_socket() {
 /// Under the user unit's sandboxing, run by systemd, the proxy starts and
 /// serves hits. Its seccomp filters can refuse a call the proxy makes:
 /// `RestrictSUIDSGID=` refused the `openat2` that reads hits (finding 18).
+/// `/large` is stored through io_uring (finding 19).
 #[tokio::test(flavor = "multi_thread")]
 async fn under_the_user_units_sandboxing() {
     let origin = Origin::start().await;
@@ -680,20 +681,92 @@ async fn under_the_user_units_sandboxing() {
         eprintln!("no systemd user manager here: nothing to check");
         return;
     };
-    let http = format!(
-        "GET /max-age HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
-        origin.http_port
-    );
+    misses_then_hits_through_the_socket(&proxy, &origin).await;
+}
+
+/// `/max-age` and `/large`, each a miss then a hit, through the proxy's
+/// socket: a sandboxed proxy has no TCP port.
+async fn misses_then_hits_through_the_socket(proxy: &Proxy, origin: &Origin) {
     let mut tunnel = proxy.tunnel("localhost", origin.http_port).await;
-    for expected in ["miss", "hit"] {
-        let reply = exchange(&mut tunnel, &http).await;
-        assert!(
-            reply
-                .to_ascii_lowercase()
-                .contains(&format!("x-cache-status: {expected}")),
-            "{reply}\n{}",
-            proxy.log()
+    for path in ["/max-age", "/large"] {
+        let http = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+            origin.http_port
         );
+        for expected in ["miss", "hit"] {
+            let reply = exchange(&mut tunnel, &http).await;
+            assert!(
+                reply
+                    .to_ascii_lowercase()
+                    .contains(&format!("x-cache-status: {expected}")),
+                "{path}: {}\n{}",
+                &reply[..reply.len().min(500)],
+                proxy.log()
+            );
+            if path == "/large" {
+                assert!(
+                    reply.ends_with(&support::large_body()),
+                    "{path}: wrong body"
+                );
+            }
+        }
+    }
+    assert_eq!(origin.hits("/max-age"), 1);
+    assert_eq!(origin.hits("/large"), 1);
+}
+
+/// durable-cache writes stored bodies through io_uring by default, which a
+/// seccomp filter can forbid, as Docker's default profile does: there the
+/// proxy refuses to start, and its error names the flag that switches
+/// io_uring off. With that flag, it stores and serves hits.
+#[tokio::test(flavor = "multi_thread")]
+async fn io_uring_forbidden() {
+    // `EPERM`, as Docker's profile answers; without it systemd kills the
+    // process at the first call.
+    const NO_IO_URING: &[&str] = &[
+        "SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register",
+        "SystemCallErrorNumber=EPERM",
+    ];
+    let Some(stderr) = support::sandboxed_exit(NO_IO_URING, &[]).await else {
+        eprintln!("no systemd user manager here: nothing to check");
+        return;
+    };
+    assert!(
+        stderr.contains("io_uring ring") && stderr.contains("--no-io-uring switches"),
+        "{stderr}"
+    );
+
+    let origin = Origin::start().await;
+    let proxy = Proxy::start_sandboxed_with(&origin, NO_IO_URING, &["--no-io-uring"])
+        .await
+        .expect("the systemd user manager answered a moment ago");
+    misses_then_hits_through_the_socket(&proxy, &origin).await;
+}
+
+/// A body well past the 64 KiB that durable-cache writes without io_uring
+/// comes back whole, from a hit and after a crash, however it was stored:
+/// left to the kernel to write back (the default), synchronised
+/// (`--sync-stores`), or without io_uring (`--no-io-uring`).
+#[tokio::test(flavor = "multi_thread")]
+async fn large_objects_come_back_whole() {
+    let body = support::large_body();
+    for args in [&[][..], &["--sync-stores"], &["--no-io-uring"]] {
+        let origin = Origin::start().await;
+        let mut proxy = Proxy::start(&origin, args).await;
+        let url = origin.https_url("/large");
+        for expected in ["miss", "hit"] {
+            let got = get(&proxy.client(), &url, &[]).await;
+            assert_eq!(got.cache(), expected, "{args:?}");
+            assert!(
+                got.body == body,
+                "{args:?}: a {expected} with the wrong body"
+            );
+        }
+        proxy.restart().await;
+        let got = get(&proxy.client(), &url, &[]).await;
+        assert_eq!(got.cache(), "hit", "{args:?}, after a crash");
+        assert!(got.body == body, "{args:?}: the wrong body after a crash");
+        assert_eq!(origin.hits("/large"), 1, "{args:?}");
     }
 }
 

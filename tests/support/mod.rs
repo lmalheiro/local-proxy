@@ -349,6 +349,10 @@ fn respond(req: Request<Bytes>, hits: &Mutex<HashMap<String, usize>>) -> Respons
             resp = resp.header("cache-control", "max-age=60");
             "x".repeat(64 * 1024).into()
         }
+        "/large" => {
+            resp = resp.header("cache-control", "max-age=60");
+            large_body().into()
+        }
         // A page with a stylesheet, a script and an image, all long-lived:
         // what a browser would normally keep in its own cache.
         "/page.html" => {
@@ -409,6 +413,15 @@ fn respond(req: Request<Bytes>, hits: &Mutex<HashMap<String, usize>>) -> Respons
 }
 
 const LONG_LIVED: &str = "public, max-age=3600";
+
+/// The body of `/large`: 1 MiB, well past the first 64 KiB that durable-cache
+/// writes without io_uring. Each 16-byte line names its own offset, so a
+/// chunk stored in the wrong place, twice, or as zeros cannot go unnoticed.
+pub fn large_body() -> String {
+    (0..1 << 16)
+        .map(|line| format!("{:015}\n", line * 16))
+        .collect()
+}
 
 // The empty icon keeps browsers from asking for `/favicon.ico`.
 const PAGE_HTML: &[u8] = b"<!doctype html><html><head><meta charset=utf-8><title>loading</title>\
@@ -484,9 +497,9 @@ pub struct Proxy {
     _tmp: Option<TempDir>,
     /// The cache, in a directory of its own (see [`Proxy::start_with_cache_in`]).
     cache: TempDir,
-    /// Run by systemd under the user unit's sandboxing (see
-    /// [`Proxy::start_sandboxed`]).
-    sandboxed: bool,
+    /// Run by systemd under the user unit's sandboxing, with these unit
+    /// properties added (see [`Proxy::start_sandboxed`]).
+    sandbox: Option<Vec<String>>,
     /// The transient unit running the proxy, while it runs sandboxed.
     unit: Option<String>,
 }
@@ -514,7 +527,7 @@ impl Proxy {
     /// cannot serve hits from the page cache, as it does in use.
     pub async fn start_with_cache_in(origin: &Origin, parent: &Path, args: &[&str]) -> Proxy {
         let origin_ca = Some(origin.ca_file.clone());
-        Self::start_in(origin_ca, args, Listen::Tcp, parent, false).await
+        Self::start_in(origin_ca, args, Listen::Tcp, parent, None).await
     }
 
     /// Like [`Proxy::start_listening`] with [`Listen::SocketOnly`], as the
@@ -522,22 +535,28 @@ impl Proxy {
     /// with the sandboxing of `contrib/systemd/local-proxy.service`. `None`
     /// where no systemd user manager answers.
     pub async fn start_sandboxed(origin: &Origin, args: &[&str]) -> Option<Proxy> {
-        let manager = Command::new("systemctl")
-            .args(["--user", "show-environment"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if !manager.is_ok_and(|status| status.success()) {
+        Self::start_sandboxed_with(origin, &[], args).await
+    }
+
+    /// Like [`Proxy::start_sandboxed`], with `properties` (`Key=value`)
+    /// added to the user unit's sandboxing.
+    pub async fn start_sandboxed_with(
+        origin: &Origin,
+        properties: &[&str],
+        args: &[&str],
+    ) -> Option<Proxy> {
+        if !systemd_user_manager() {
             return None;
         }
         let origin_ca = Some(origin.ca_file.clone());
         let parent = Path::new(env!("CARGO_TARGET_TMPDIR"));
-        Some(Self::start_in(origin_ca, args, Listen::SocketOnly, parent, true).await)
+        let sandbox = Some(properties.iter().map(|p| p.to_string()).collect());
+        Some(Self::start_in(origin_ca, args, Listen::SocketOnly, parent, sandbox).await)
     }
 
     async fn start_trusting(origin_ca: Option<PathBuf>, args: &[&str], listen: Listen) -> Proxy {
         let parent = Path::new(env!("CARGO_TARGET_TMPDIR"));
-        Self::start_in(origin_ca, args, listen, parent, false).await
+        Self::start_in(origin_ca, args, listen, parent, None).await
     }
 
     async fn start_in(
@@ -545,7 +564,7 @@ impl Proxy {
         args: &[&str],
         listen: Listen,
         cache_parent: &Path,
-        sandboxed: bool,
+        sandbox: Option<Vec<String>>,
     ) -> Proxy {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tempfile::Builder::new()
@@ -561,7 +580,7 @@ impl Proxy {
             listen,
             _tmp: Some(tmp),
             cache,
-            sandboxed,
+            sandbox,
             unit: None,
         };
         proxy.spawn().await;
@@ -618,23 +637,8 @@ impl Proxy {
         .unwrap();
         let log = std::fs::File::create(self.dir.join("proxy.log")).unwrap();
         let binary = env!("CARGO_BIN_EXE_local-proxy");
-        let mut command = if self.sandboxed {
-            // systemd-run waits for the unit and passes its output on.
-            static UNITS: AtomicUsize = AtomicUsize::new(0);
-            let unit = format!(
-                "local-proxy-test-{}-{}",
-                std::process::id(),
-                UNITS.fetch_add(1, Ordering::Relaxed)
-            );
-            let mut command = Command::new("systemd-run");
-            command
-                .args(["--user", "--quiet", "--collect", "--pipe", "--wait"])
-                .arg(format!("--unit={unit}"))
-                .arg("--setenv=RUST_LOG=info");
-            for setting in user_unit_sandboxing() {
-                command.arg(format!("--property={setting}"));
-            }
-            command.arg("--").arg(binary);
+        let mut command = if let Some(properties) = &self.sandbox {
+            let (command, unit) = systemd_run(properties);
             self.unit = Some(unit);
             command
         } else {
@@ -790,6 +794,88 @@ impl Drop for Proxy {
     fn drop(&mut self) {
         self.kill();
     }
+}
+
+/// Whether a systemd user manager answers, to run the proxy as a transient
+/// user unit.
+pub fn systemd_user_manager() -> bool {
+    Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// A command that runs the proxy binary, given as its further arguments, as
+/// a transient user unit under the user unit's sandboxing plus `properties`,
+/// and the unit's name. systemd-run waits for the unit and passes its
+/// output on, and its exit status.
+fn systemd_run(properties: &[String]) -> (Command, String) {
+    static UNITS: AtomicUsize = AtomicUsize::new(0);
+    let unit = format!(
+        "local-proxy-test-{}-{}",
+        std::process::id(),
+        UNITS.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut command = Command::new("systemd-run");
+    command
+        .args(["--user", "--quiet", "--collect", "--pipe", "--wait"])
+        .arg(format!("--unit={unit}"))
+        .arg("--setenv=RUST_LOG=info");
+    for setting in user_unit_sandboxing().iter().chain(properties) {
+        command.arg(format!("--property={setting}"));
+    }
+    command.arg("--").arg(env!("CARGO_BIN_EXE_local-proxy"));
+    (command, unit)
+}
+
+/// Run the proxy on a socket alone, with a new cache under the target
+/// directory, as [`Proxy::start_sandboxed_with`] would, and wait for it to
+/// exit, for a proxy that must refuse to start: what it wrote to stderr,
+/// or `None` where no systemd user manager answers. Panics if it is still
+/// running after 20 s.
+pub async fn sandboxed_exit(properties: &[&str], args: &[&str]) -> Option<String> {
+    if !systemd_user_manager() {
+        return None;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::Builder::new()
+        .prefix("cache")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let properties: Vec<String> = properties.iter().map(|p| p.to_string()).collect();
+    let (command, unit) = systemd_run(&properties);
+    let mut command = tokio::process::Command::from(command);
+    let child = command
+        .arg("--socket")
+        .arg(dir.path().join("proxy.sock"))
+        .arg("--cache-dir")
+        .arg(cache.path())
+        .arg("--ca-dir")
+        .arg(dir.path().join("ca"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("cannot start systemd-run");
+    let exited = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await;
+    let Ok(output) = exited else {
+        let _ = Command::new("systemctl")
+            .args(["--user", "kill", "--signal=SIGKILL", &unit])
+            .stderr(Stdio::null())
+            .status();
+        panic!("the proxy is still running after 20 s, under {properties:?}");
+    };
+    let output = output.unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !output.status.success(),
+        "the proxy exited successfully: {stderr}"
+    );
+    Some(stderr)
 }
 
 /// The settings under "# Sandboxing" in `contrib/systemd/local-proxy.service`,
